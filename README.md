@@ -26,7 +26,7 @@
 | 参数 | 作用 |
 | --- | --- |
 | `--lan` | 绑定检测到的局域网 IPv4，供同一 Wi-Fi 设备访问（会暴露服务） |
-| `--port <n>` | 指定 Web 端口，默认 3080，被占用时在 3081–3099 顺延 |
+| `--port <n>` | 指定 Web 端口；默认 3080，仅未指定端口时才会在 3081–3099 自动顺延，显式端口被占用会报错 |
 | `--no-open` | 服务就绪后不自动唤起浏览器 |
 | `--fast` | 跳过在线版本检查，直接用本地版本秒启 |
 | `--reinstall` | 强制重新拉取 dsh 并自检依赖 |
@@ -47,13 +47,14 @@
 所有运行时数据都在脚本同级的 `dsh-runtime\`：
 
 - 整个目录可以直接删除，等价于 `--clean`；
-- 安装中断留下的 `.node-install-*` / `.node-backup-*` / `*.download` 会在下次启动时自动清理（超过 1 小时的残留）；
+- 安装中断留下的 `.node-install-*` / `.node-backup-*` / `.node-tmp-*` / `*.download` 会在下次启动时自动清理（超过 1 小时的残留）；
 - 已在 `.gitignore` 中排除，不会进入版本库。
 
 ## 系统要求
 
 - Windows 10 / 11，x64 或 ARM64
 - Windows PowerShell 5.1（系统自带）
+- 脚本所在目录必须可写：安装器会在同级创建 `dsh-runtime\`，放在 `Program Files` 等只读目录会失败
 - 能访问 npm registry 与 nodejs.org，或配置了可用的 `HTTPS_PROXY` / `HTTP_PROXY`
 - 建议安装 Visual C++ 2015–2022 运行库；缺失时脚本会提示，原生模块自检也会给出明确错误
 

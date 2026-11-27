@@ -96,14 +96,35 @@ $ProgressPreference = 'SilentlyContinue'
 # PowerShell 按 UTF-8 写出的字节会被控制台按 GBK 解读，中文全部变成乱码。
 # 因此先把代码页切到 65001(UTF-8) 再设置编码；切换失败则按原代码页输出。
 $consoleCodePage = 65001
+$previousCodePage = $null
+$Global:OriginalCodePage = $null
+$Global:ConsoleCodePageChanged = $false
 try {
     $previousCodePage = [Console]::OutputEncoding.CodePage
     $null = & chcp.com $consoleCodePage 2>&1
     if ($LASTEXITCODE -ne 0) {
         $consoleCodePage = $previousCodePage
+    } elseif ($previousCodePage -ne $consoleCodePage) {
+        # 从已有 cmd 窗口运行时，退出后要把该窗口的代码页还原。
+        $Global:OriginalCodePage = $previousCodePage
+        $Global:ConsoleCodePageChanged = $true
     }
 } catch {
-    $consoleCodePage = [Console]::OutputEncoding.CodePage
+    try { $consoleCodePage = [Console]::OutputEncoding.CodePage } catch { $consoleCodePage = 936 }
+}
+
+function Restore-ConsoleCodePage {
+    if (-not $Global:ConsoleCodePageChanged -or $null -eq $Global:OriginalCodePage) { return }
+    # 先把 PowerShell 的输出编码切回原代码页，再执行 chcp；顺序反了会让 chcp 的
+    # 输出按 UTF-8 解码，在部分终端上表现为一串空行。
+    try {
+        $legacy = [System.Text.Encoding]::GetEncoding($Global:OriginalCodePage)
+        try { [Console]::OutputEncoding = $legacy } catch {}
+        try { [Console]::InputEncoding = $legacy } catch {}
+        $OutputEncoding = $legacy
+    } catch {}
+    try { $null = & chcp.com $Global:OriginalCodePage 2>&1 } catch {}
+    $null = $Global:ConsoleCodePageChanged = $false
 }
 
 $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
@@ -159,6 +180,7 @@ $NpmConfig = Join-Path $RuntimeRoot 'installer.npmrc'
 $NpmCache = Join-Path $RuntimeRoot 'npm-cache'
 $FallbackNodeVersion = 'v24.21.0'
 $AllowedInstallScripts = '@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs'
+# 与当前 @deepseek-ai/dsh latest 的 engines.node 对齐；上游提高门槛时需同步更新。
 $MinimumNodeVersion = [version]'24.9.0'
 $MinimumNpmVersion = [version]'11.16.0'
 # 已知版本的兜底哈希：当 npmmirror 与 nodejs.org 的 SHASUMS256.txt 都暂时不可达时，
@@ -166,6 +188,48 @@ $MinimumNpmVersion = [version]'11.16.0'
 $KnownNodeArchiveHashes = @{
     'node-v24.21.0-win-x64.zip'   = '158f7685b44de51f6c0df1d153526cbcd3e1bc739a8dfc607721cef75de9e541'
     'node-v24.21.0-win-arm64.zip' = '8779b1bde1d39f8d420e3b57aa657b39891af434d3de44a919044cec06785921'
+}
+
+# 单实例锁：两个安装器同时操作同一个 dsh-runtime 会互相移动/删除运行时。
+$Global:SetupMutex = $null
+$Global:SkipFinalWait = $false
+$Global:SetupExitCode = 0
+
+function Get-SetupMutexName {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($SetupRoot.ToLowerInvariant()))
+    } finally {
+        $sha.Dispose()
+    }
+    $suffix = ([BitConverter]::ToString($bytes)).Replace('-', '').Substring(0, 16)
+    return "Local\DeepSeekHarnessSetup-$suffix"
+}
+
+function Enter-SetupMutex {
+    try {
+        $mutex = New-Object System.Threading.Mutex -ArgumentList $false, (Get-SetupMutexName)
+    } catch {
+        # 命名互斥体不可用时退回无锁行为，不能因此阻断安装。
+        return $true
+    }
+
+    $acquired = $false
+    try {
+        $acquired = $mutex.WaitOne(0, $false)
+    } catch [System.Threading.AbandonedMutexException] {
+        # 上一个实例崩溃留下的互斥体：当前进程已取得所有权。
+        $acquired = $true
+    } catch {
+        $acquired = $false
+    }
+
+    if ($acquired) {
+        $Global:SetupMutex = $mutex
+        return $true
+    }
+    try { $mutex.Dispose() } catch {}
+    return $false
 }
 
 
@@ -496,32 +560,51 @@ function Start-WebHeartbeatPing {
 }
 
 function Get-LocalLanIp {
-    # 先按网卡别名挑地址；NetTCPIP 模块在精简系统/旧版本上可能不存在，
-    # 这种异常必须局限在这一段里，否则下面的 DNS 回退永远执行不到，
-    # --lan 会直接报"未检测到局域网地址"。
-    $ip = $null
-    try {
-        $ip = (Get-NetIPAddress -AddressFamily IPv4 -InterfaceAlias "Wi-Fi*", "以太网*", "Ethernet*", "WLAN*", "本地连接*" -ErrorAction SilentlyContinue |
-            Where-Object {
-                $_.IPAddress -notmatch "^(169\.254|127\.)" -and
-                $_.PrefixOrigin -ne "WellKnown" -and
-                $_.InterfaceAlias -notmatch "(vEthernet|VirtualBox|VMware|WSL|Tailscale|ZeroTier)"
-            } |
-            Select-Object -First 1).IPAddress
-    } catch {
-        $ip = $null
-    }
-    if (-not [string]::IsNullOrWhiteSpace($ip)) {
-        return $ip
-    }
+    # 选择局域网地址时要避开虚拟网卡：Hyper-V/WSL/Docker 等地址通常无法被手机访问。
+    # NetTCPIP 模块在精简系统上可能不存在，因此下面按“NetTCPIP → .NET 网卡 → DNS”逐级回退。
+    $virtualPattern = '(?i)(vEthernet|VirtualBox|VMware|WSL|Tailscale|ZeroTier|Hyper-V|Docker|Loopback|Teredo|ISATAP)'
 
     try {
-        return ([System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()) |
-            Where-Object { $_.AddressFamily -eq "InterNetwork" -and $_.IPAddressToString -notmatch "^(127\.|169\.254)" } |
-            Select-Object -First 1).IPAddressToString
-    } catch {
-        return $null
-    }
+        $candidate = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
+            Where-Object {
+                $_.IPAddress -notmatch '^(169\.254|127\.)' -and
+                $_.PrefixOrigin -ne 'WellKnown' -and
+                $_.AddressState -eq 'Preferred' -and
+                $_.InterfaceAlias -notmatch $virtualPattern
+            } |
+            Select-Object -First 1
+        if ($null -ne $candidate -and -not [string]::IsNullOrWhiteSpace($candidate.IPAddress)) {
+            return $candidate.IPAddress
+        }
+    } catch {}
+
+    # 不使用 DNS 主机名回退：很多精简系统/多网卡机器会按不确定顺序返回虚拟网卡地址。
+    try {
+        foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+            if ($nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback -or
+                $nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Tunnel) { continue }
+            if (('{0} {1}' -f $nic.Name, $nic.Description) -match $virtualPattern) { continue }
+
+            foreach ($address in $nic.GetIPProperties().UnicastAddresses) {
+                if ($address.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and
+                    $address.Address.IPAddressToString -notmatch '^(127\.|169\.254)') {
+                    return $address.Address.IPAddressToString
+                }
+            }
+        }
+    } catch {}
+
+    # 最后才用 DNS，仍然排除 loopback/APIPA；虚拟网卡在这里已无法识别。
+    try {
+        $dnsAddress = [System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()) |
+            Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and $_.IPAddressToString -notmatch '^(127\.|169\.254)' } |
+            Select-Object -First 1
+        if ($null -ne $dnsAddress) {
+            return $dnsAddress.IPAddressToString
+        }
+    } catch {}
+    return $null
 }
 
 function Get-HardwareSpecSummary {
@@ -679,7 +762,7 @@ function Show-Help {
     Write-Host (T '  │    --reinstall, --update 强制重装：重拉核心包并自检依赖' '  │    --reinstall, --update Reinstall: refetch core & probe') -ForegroundColor Gray
     Write-Host (T '  │    --clean, --reset      清理并重置便携目录 (dsh-runtime)' '  │    --clean, --reset      Clean portable runtime directory') -ForegroundColor Gray
     Write-Host (T '  │    --create-shortcut     创建桌面快捷方式 (--shortcut)' '  │    --create-shortcut     Create shortcut (--shortcut)') -ForegroundColor Gray
-    Write-Host (T '  │    --port <端口号>       指定 Web 端口（默认 3080 自动顺延）' '  │    --port <number>       Set web port (default: 3080 auto)') -ForegroundColor Gray
+    Write-Host (T '  │    --port <端口号>       指定 Web 端口（默认 3080；仅默认端口被占用时顺延）' '  │    --port <number>       Set web port (default 3080; auto only when omitted)') -ForegroundColor Gray
     Write-Host (T '  │    --lang <zh|en>        切换界面语言（默认系统语言自适应）' '  │    --lang <zh|en>        Switch language (default: system)') -ForegroundColor Gray
     Write-Host (T '  │    --no-open             服务就绪后不自动唤起默认浏览器' '  │    --no-open             Do not open browser automatically') -ForegroundColor Gray
     Write-Host (T '  │    --lan                 绑定局域网 IPv4（同 Wi-Fi 访问，会暴露服务）' '  │    --lan                 Bind LAN IPv4 (same Wi-Fi; exposes service)') -ForegroundColor Gray
@@ -1626,7 +1709,7 @@ function Get-WebPort {
             throw (T "指定的端口数值无效：$($env:DSH_SETUP_PORT)" "Invalid port option: $($env:DSH_SETUP_PORT)")
         }
         if (-not (Test-LocalPortAvailable -Port $requested -Address $HostAddress)) {
-            throw (T "指定端口 $requested 已被占用，请更换端口后重试。" "Specified port $requested is already in use. Please choose another port.")
+            throw (T "指定端口 $requested 已被占用；指定端口不会自动顺延，请更换端口，或省略 --port 让安装器在 3080-3099 中自动选择。" "Specified port $requested is already in use. Explicit ports are not auto-shifted; choose another port or omit --port to auto-select from 3080-3099.")
         }
         return $requested
     }
@@ -1648,7 +1731,8 @@ function Main {
     if ($env:DSH_SETUP_HELP -eq '1') {
         Show-Help
         Wait-ForClose (T '按回车键关闭窗口...' 'Press Enter to exit...')
-        exit 0
+        $Global:SkipFinalWait = $true
+        return
     }
 
     if (-not [string]::IsNullOrWhiteSpace($env:DSH_SETUP_BAD_ARG)) {
@@ -1674,6 +1758,14 @@ function Main {
         throw (T "语言参数仅支持 zh 或 en：$($env:DSH_SETUP_LANG)" "Language parameter only supports zh or en: $($env:DSH_SETUP_LANG)")
     }
 
+    if (-not (Enter-SetupMutex)) {
+        Write-Host ''
+        Write-Fail (T '另一个安装器实例正在运行，本次操作已取消。' 'Another installer instance is already running; this run was canceled.')
+        Write-Info (T '请等待另一个窗口完成，或关闭它后重试。' 'Wait for the other window to finish, or close it and retry.')
+        $Global:SetupExitCode = 1
+        return
+    }
+
     Set-Location -LiteralPath $SetupRoot
     Show-Banner
 
@@ -1685,8 +1777,8 @@ function Main {
             'r' { $env:DSH_SETUP_REINSTALL = '1' }
             'c' { $env:DSH_SETUP_CLEAN = '1'; $Global:CleanFromMenu = $true }
             's' { $env:DSH_SETUP_SHORTCUT = '1' }
-            'h' { Show-Help; Wait-ForClose (T '按回车键关闭窗口...' 'Press Enter to exit...'); exit 0 }
-            'q' { exit 0 }
+            'h' { Show-Help; Wait-ForClose (T '按回车键关闭窗口...' 'Press Enter to exit...'); $Global:SkipFinalWait = $true; return }
+            'q' { $Global:SkipFinalWait = $true; return }
         }
     }
 
@@ -1704,7 +1796,8 @@ function Main {
             if ($answer.Trim() -notmatch '^y') {
                 Write-Notice (T '已取消清理，未删除任何文件。' 'Cleanup canceled; nothing was deleted.')
                 Wait-ForClose (T '按回车键关闭窗口...' 'Press Enter to exit...')
-                exit 0
+                $Global:SkipFinalWait = $true
+                return
             }
         }
         if (Test-Path -LiteralPath $RuntimeRoot) {
@@ -1719,7 +1812,8 @@ function Main {
             Write-Ok (T '便携运行时目录不存在，无需清理。' 'Portable runtime does not exist, nothing to clean.')
         }
         Wait-ForClose (T '按回车键关闭窗口...' 'Press Enter to exit...')
-        exit 0
+        $Global:SkipFinalWait = $true
+        return
     }
 
     # 快捷方式创建指令
@@ -1734,7 +1828,8 @@ function Main {
             Write-Ok (T ("已在桌面创建快捷方式{0}：{1}" -f $modeDesc, $lnk) ("Shortcut created{0}: {1}" -f $modeDesc, $lnk))
         }
         Wait-ForClose (T '按回车键关闭窗口...' 'Press Enter to exit...')
-        exit 0
+        $Global:SkipFinalWait = $true
+        return
     }
 
     # Visual C++ 运行库健康体检
@@ -1810,8 +1905,9 @@ function Main {
 
 try {
     Main
-    Wait-ForClose (T '按回车键关闭窗口...' 'Press Enter to exit...')
-    exit 0
+    if (-not $Global:SkipFinalWait) {
+        Wait-ForClose (T '按回车键关闭窗口...' 'Press Enter to exit...')
+    }
 } catch {
     if ($Global:InPipeline) {
         Write-Host '  │' -ForegroundColor DarkCyan
@@ -1822,5 +1918,13 @@ try {
     Write-Fail (T ("运行遇到错误：{0}" -f $_.Exception.Message) ("Execution error: {0}" -f $_.Exception.Message))
     Show-TroubleshootingCard
     Wait-ForClose (T '请查看上方错误信息，然后按回车键关闭窗口...' 'Please check error message above, then press Enter to exit...')
-    exit 1
+    $Global:SetupExitCode = 1
+} finally {
+    Restore-ConsoleCodePage
+    if ($null -ne $Global:SetupMutex) {
+        try { $null = $Global:SetupMutex.ReleaseMutex() } catch {}
+        try { $Global:SetupMutex.Dispose() } catch {}
+        $Global:SetupMutex = $null
+    }
 }
+exit $Global:SetupExitCode
