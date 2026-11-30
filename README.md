@@ -62,6 +62,14 @@
 
 默认跟随 npm 上 `@deepseek-ai/dsh` 的 `latest` 标签，**官方发布预发布版（rc）时也会跟随**。这是刻意选择：机房机器不常维护，跟上 latest 比钉死旧版更省事。需要固定版本时用 `--reinstall` 配合上游 tag，或自行修改安装参数。
 
+## 开发与校验
+
+改完脚本先本地跑一遍校验，再同步 `使用说明.md` 里公布的 SHA-256：
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-installer.ps1
+
+CI（GitHub Actions）在每次 push / PR 时执行同一脚本：检查 UTF-8 BOM、CRLF、批处理头 ASCII、内嵌 PowerShell 语法，以及文档哈希是否与文件一致。
+
 ## 详细文档
 
 安装步骤、故障排查、加速链接与校验命令见 [使用说明.md](使用说明.md)。
