@@ -578,7 +578,8 @@ function Get-LocalLanIp {
         }
     } catch {}
 
-    # 不使用 DNS 主机名回退：很多精简系统/多网卡机器会按不确定顺序返回虚拟网卡地址。
+    # 第二级回退：直接枚举 .NET 网卡，跳过 Down/Tunnel/Loopback；这一级能识别
+    # 网卡描述里的虚拟化关键字（NetTCPIP 不可用时的主力路径）。
     try {
         foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
             if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
@@ -595,7 +596,7 @@ function Get-LocalLanIp {
         }
     } catch {}
 
-    # 最后才用 DNS，仍然排除 loopback/APIPA；虚拟网卡在这里已无法识别。
+    # 最后一级才用 DNS 主机名解析：此时已无法识别虚拟网卡，只排除 loopback/APIPA。
     try {
         $dnsAddress = [System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()) |
             Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and $_.IPAddressToString -notmatch '^(127\.|169\.254)' } |
@@ -843,6 +844,11 @@ function Get-MachineArchitecture {
         $value = $env:PROCESSOR_ARCHITECTURE
     }
 
+    # 极端精简的系统镜像可能两个变量都为空；此处显式报错，避免空引用。
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        throw (T '无法读取系统架构（PROCESSOR_ARCHITECTURE 为空）。请确认系统完整性后重试。' 'Cannot read the system architecture (PROCESSOR_ARCHITECTURE is empty). Verify the system integrity and retry.')
+    }
+
     switch ($value.ToUpperInvariant()) {
         'AMD64' { return 'x64' }
         'ARM64' { return 'arm64' }
@@ -880,16 +886,18 @@ function Invoke-ParallelRegistryQuery {
 
     $officialRes = $null
     $mirrorRes = $null
+    $client = $null
 
     try {
         Add-Type -AssemblyName System.Net.Http -ErrorAction Stop
         $handler = New-Object System.Net.Http.HttpClientHandler
-        $proxyUri = $env:HTTPS_PROXY
-        if ([string]::IsNullOrWhiteSpace($proxyUri)) { $proxyUri = $env:HTTP_PROXY }
-        if ([string]::IsNullOrWhiteSpace($proxyUri)) { $proxyUri = $env:ALL_PROXY }
-        if (-not [string]::IsNullOrWhiteSpace($proxyUri)) {
+        # 与 Invoke-RestMethod 回退、压缩包下载共用同一套代理解析：裸 host:port
+        # 补成 http://，socks5 等 WebProxy 不支持的协议直接跳过（否则
+        # GetStringAsync 会立刻返回 faulted task，一个源都查不到）。
+        $proxyArgument = Get-EnvProxyArgument
+        if ($proxyArgument.ContainsKey('Proxy')) {
             try {
-                $handler.Proxy = New-Object System.Net.WebProxy($proxyUri)
+                $handler.Proxy = New-Object System.Net.WebProxy($proxyArgument.Proxy)
                 $handler.UseProxy = $true
             } catch {}
         }
@@ -898,26 +906,32 @@ function Invoke-ParallelRegistryQuery {
         $client.DefaultRequestHeaders.Add('User-Agent', 'deepseek-harness-windows-installer')
         $client.DefaultRequestHeaders.Add('Accept', 'application/vnd.npm.install-v1+json')
 
-        $taskOff = $client.GetStringAsync("$OfficialRegistry/@deepseek-ai%2Fdsh")
-        $taskMir = $client.GetStringAsync("$MirrorRegistry/@deepseek-ai%2Fdsh")
+        $taskOff = $null
+        $taskMir = $null
+        try { $taskOff = $client.GetStringAsync("$OfficialRegistry/@deepseek-ai%2Fdsh") } catch {}
+        try { $taskMir = $client.GetStringAsync("$MirrorRegistry/@deepseek-ai%2Fdsh") } catch {}
 
         # 智能竞速等待：国内镜像通常极速返回，一旦镜像完成，最多再给官方 1.2 秒缓冲，避免死等超时
         $stopwatch = [Diagnostics.Stopwatch]::StartNew()
         $maxWaitMs = $TimeoutSec * 1000
         $mirrorDoneTime = -1
 
-        while ($stopwatch.ElapsedMilliseconds -lt $maxWaitMs) {
-            if ($taskOff.IsCompleted -and $taskMir.IsCompleted) { break }
-            if ($taskMir.IsCompleted -and $mirrorDoneTime -lt 0) {
-                $mirrorDoneTime = $stopwatch.ElapsedMilliseconds
+        if ($null -ne $taskOff -or $null -ne $taskMir) {
+            while ($stopwatch.ElapsedMilliseconds -lt $maxWaitMs) {
+                $offSettled = ($null -eq $taskOff -or $taskOff.IsCompleted)
+                $mirSettled = ($null -eq $taskMir -or $taskMir.IsCompleted)
+                if ($offSettled -and $mirSettled) { break }
+                if ($mirSettled -and $mirrorDoneTime -lt 0) {
+                    $mirrorDoneTime = $stopwatch.ElapsedMilliseconds
+                }
+                if ($mirrorDoneTime -ge 0 -and ($stopwatch.ElapsedMilliseconds - $mirrorDoneTime) -gt 1200) {
+                    break
+                }
+                Start-Sleep -Milliseconds 40
             }
-            if ($mirrorDoneTime -ge 0 -and ($stopwatch.ElapsedMilliseconds - $mirrorDoneTime) -gt 1200) {
-                break
-            }
-            Start-Sleep -Milliseconds 40
         }
 
-        if ($taskOff.IsCompleted -and -not $taskOff.IsFaulted -and -not $taskOff.IsCanceled) {
+        if ($null -ne $taskOff -and $taskOff.IsCompleted -and -not $taskOff.IsFaulted -and -not $taskOff.IsCanceled) {
             try {
                 $meta = $taskOff.Result | ConvertFrom-Json
                 $latest = [string]$meta.'dist-tags'.latest
@@ -931,7 +945,7 @@ function Invoke-ParallelRegistryQuery {
             } catch {}
         }
 
-        if ($taskMir.IsCompleted -and -not $taskMir.IsFaulted -and -not $taskMir.IsCanceled) {
+        if ($null -ne $taskMir -and $taskMir.IsCompleted -and -not $taskMir.IsFaulted -and -not $taskMir.IsCanceled) {
             try {
                 $meta = $taskMir.Result | ConvertFrom-Json
                 $latest = [string]$meta.'dist-tags'.latest
@@ -945,9 +959,22 @@ function Invoke-ParallelRegistryQuery {
             } catch {}
         }
     } catch {
-        # 异常情况下安全回退到 Invoke-RestMethod
+        # HttpClient 路径整体不可用；交给下面统一回退。
+    } finally {
+        if ($null -ne $client) {
+            try { $client.Dispose() } catch {}
+        }
+    }
+
+    # 回退条件不再依赖异常：GetStringAsync 在代理协议不受支持时返回的是
+    # faulted task（不抛异常），旧的实现因此永远不会回退。哪个源没拿到结果
+    # 就补查哪个，避免成功路径白等超时。
+    if ($null -eq $officialRes -or $null -eq $mirrorRes) {
         $proxyArgument = Get-EnvProxyArgument
-        foreach ($target in @(@($OfficialRegistry, 'npm 官方仓库'), @($MirrorRegistry, '国内 npm 镜像'))) {
+        $targets = @()
+        if ($null -eq $officialRes) { $targets += , @($OfficialRegistry, 'npm 官方仓库') }
+        if ($null -eq $mirrorRes) { $targets += , @($MirrorRegistry, '国内 npm 镜像') }
+        foreach ($target in $targets) {
             try {
                 $meta = Invoke-RestMethod -Uri "$($target[0])/@deepseek-ai%2Fdsh" -TimeoutSec 5 -Headers @{ Accept = 'application/vnd.npm.install-v1+json' } @proxyArgument
                 $lat = [string]$meta.'dist-tags'.latest
@@ -956,10 +983,6 @@ function Invoke-ParallelRegistryQuery {
                     if ($target[0] -eq $OfficialRegistry) { $officialRes = $obj } else { $mirrorRes = $obj }
                 }
             } catch {}
-        }
-    } finally {
-        if ($null -ne $client) {
-            try { $client.Dispose() } catch {}
         }
     }
 
@@ -1255,7 +1278,13 @@ function Test-ZipArchive {
             }
             for ($i = $filled - 22; $i -ge 0; $i--) {
                 if ($tail[$i] -eq 0x50 -and $tail[$i + 1] -eq 0x4B -and $tail[$i + 2] -eq 0x05 -and $tail[$i + 3] -eq 0x06) {
-                    return $true
+                    # 结束记录必须紧贴文件末尾：22 字节固定头 + 可选注释长度。
+                    # 只认签名不看位置的话，一个"中间恰好出现 PK\x05\x06"的
+                    # 残缺文件也会被判为完整压缩包。
+                    $commentLength = [int]$tail[$i + 20] + ([int]$tail[$i + 21] * 256)
+                    if (($i + 22 + $commentLength) -eq $filled) {
+                        return $true
+                    }
                 }
             }
             return $false
@@ -1267,6 +1296,26 @@ function Test-ZipArchive {
     }
 }
 
+function Get-Sha256Hex {
+    param([string]$Path)
+
+    # 不要用 Get-FileHash：从 PowerShell 7 的终端（Windows Terminal / VS Code）
+    # 启动本脚本时，继承下来的 PSModulePath 指向 7.x 的模块目录，Windows
+    # PowerShell 5.1 加载 Microsoft.PowerShell.Utility 会失败，Get-FileHash
+    # 变成未知命令。那会让"校验"这一步抛错，并被上层误判成"下载失败"。
+    # 直接用 .NET 计算哈希，不依赖任何 cmdlet。
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        $digest = $sha.ComputeHash($stream)
+    } finally {
+        if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
+        try { $sha.Dispose() } catch {}
+    }
+    return ([BitConverter]::ToString($digest)).Replace('-', '').ToLowerInvariant()
+}
+
 function Invoke-FileDownload {
     param(
         [string[]]$Uris,
@@ -1274,8 +1323,17 @@ function Invoke-FileDownload {
         [string]$ExpectedSha256 = ''
     )
 
+    # 下载失败与校验失败必须分开统计：两者的排障方向完全不同（网络 vs 镜像/
+    # 代理篡改），混成一句"下载地址失败"会把用户带偏。
     $lastError = $null
-    foreach ($uri in ($Uris | Select-Object -Unique)) {
+    $downloadFailures = 0
+    $checksumFailures = 0
+    $sequence = @($Uris | Select-Object -Unique)
+    $total = $sequence.Count
+    $index = 0
+
+    foreach ($uri in $sequence) {
+        $index++
         if (Test-Path -LiteralPath $Destination) {
             Remove-Item -LiteralPath $Destination -Force
         }
@@ -1283,30 +1341,47 @@ function Invoke-FileDownload {
         Write-Info (T ("正在下载：{0}" -f $uri) ("Downloading: {0}" -f $uri))
         try {
             Invoke-SingleDownload -Uri $uri -Destination $Destination
+        } catch {
+            $downloadFailures++
+            $lastError = $_.Exception.Message
+            Write-Notice (T ("下载失败（{0}/{1}），尝试下一个地址：{2}" -f $index, $total, $_.Exception.Message) ("Download failed ({0}/{1}), trying next URL: {2}" -f $index, $total, $_.Exception.Message))
+            continue
+        }
 
-            $file = Get-Item -LiteralPath $Destination
+        # 文件已落盘，下面只做完整性校验；任何失败都归类为"校验失败"。
+        try {
+            $file = Get-Item -LiteralPath $Destination -ErrorAction Stop
             if ($file.Length -le 0) {
                 throw (T '下载结果为空文件' 'Downloaded file is empty.')
             }
             if (-not (Test-ZipArchive -Path $Destination)) {
-                throw (T '下载结果不是有效的 Node.js 压缩包' 'Downloaded file is not a valid Node.js zip archive.')
+                throw (T '下载结果不是有效的 Node.js 压缩包（可能被代理或镜像改写）' 'Downloaded file is not a valid Node.js zip archive (possibly rewritten by a proxy or mirror).')
             }
             if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
-                $actualHash = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
+                $actualHash = Get-Sha256Hex -Path $Destination
                 $wantedHash = $ExpectedSha256.ToLowerInvariant()
                 if ($actualHash -ne $wantedHash) {
-                    throw (T ("SHA-256 校验失败：期望 {0}，实际 {1}" -f $wantedHash, $actualHash) ("SHA-256 mismatch: expected {0}, got {1}" -f $wantedHash, $actualHash))
+                    throw (T ("SHA-256 不匹配：期望 {0}，实际 {1}" -f $wantedHash, $actualHash) ("SHA-256 mismatch: expected {0}, got {1}" -f $wantedHash, $actualHash))
                 }
                 Write-Ok (T 'Node.js 压缩包 SHA-256 校验通过' 'Node.js archive SHA-256 verified')
+            } else {
+                Write-Notice (T '未取得官方 SHA-256，本次仅校验压缩包结构' 'No official SHA-256 available; only the archive structure was checked')
             }
             return
         } catch {
+            $checksumFailures++
             $lastError = $_.Exception.Message
-            Write-Notice (T ("当前下载地址失败：{0}" -f $_.Exception.Message) ("Current download URL failed: {0}" -f $_.Exception.Message))
+            Write-Notice (T ("完整性校验未通过（{0}/{1}），已放弃该下载源：{2}" -f $index, $total, $_.Exception.Message) ("Integrity check failed ({0}/{1}), discarding this source: {2}" -f $index, $total, $_.Exception.Message))
+            if (Test-Path -LiteralPath $Destination) {
+                try { Remove-Item -LiteralPath $Destination -Force } catch {}
+            }
         }
     }
 
     $detail = if ([string]::IsNullOrWhiteSpace($lastError)) { '' } else { T ("最近错误：{0}" -f $lastError) ("Last error: {0}" -f $lastError) }
+    if ($checksumFailures -gt 0) {
+        throw (T ("所有下载源均未通过完整性校验（下载失败 {0} 次，校验失败 {1} 次）。文件已下载但内容不可信，请检查代理、镜像或系统时间后重试。{2}" -f $downloadFailures, $checksumFailures, $detail) ("Every download source failed the integrity check ({0} download failure(s), {1} checksum failure(s)). The file arrived but its content is untrusted; check the proxy, mirror, or system clock and retry. {2}" -f $downloadFailures, $checksumFailures, $detail))
+    }
     throw (T ("所有 Node.js 下载地址均不可用，请检查网络连接后重试。{0}" -f $detail) ("All Node.js download URLs failed. Please check network and retry. {0}" -f $detail))
 }
 
@@ -1807,6 +1882,8 @@ function Main {
                 Write-Ok (T '便携运行时已彻底清理完成。下次运行将重新进行全新部署。' 'Portable runtime cleaned. Fresh deployment on next run.')
             } catch {
                 Write-Fail (T ("清理失败（请先确保关闭正在运行的 DeepSeek Harness 窗口与服务）：{0}" -f $_.Exception.Message) ("Cleanup failed: {0}" -f $_.Exception.Message))
+                # 清理没做成必须反映到退出码，否则自动化脚本会把失败当成功。
+                $Global:SetupExitCode = 1
             }
         } else {
             Write-Ok (T '便携运行时目录不存在，无需清理。' 'Portable runtime does not exist, nothing to clean.')
@@ -1826,6 +1903,9 @@ function Main {
         if ($null -ne $lnk) {
             $modeDesc = if ($shortcutArgs.Count -gt 0) { (T ("（包含 {0} 启动参数）" -f ($shortcutArgs -join ' ')) (" (with {0} args)" -f ($shortcutArgs -join ' '))) } else { '' }
             Write-Ok (T ("已在桌面创建快捷方式{0}：{1}" -f $modeDesc, $lnk) ("Shortcut created{0}: {1}" -f $modeDesc, $lnk))
+        } else {
+            # 失败原因已由 New-DesktopShortcut 打印，这里只需让退出码可见。
+            $Global:SetupExitCode = 1
         }
         Wait-ForClose (T '按回车键关闭窗口...' 'Press Enter to exit...')
         $Global:SkipFinalWait = $true

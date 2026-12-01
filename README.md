@@ -7,7 +7,8 @@
 ## 它做了什么
 
 - **便携 Node.js**：下载官方 zip 解压到 `dsh-runtime\node`，不替换系统 Node，不改系统环境变量。
-- **完整性校验**：内置已知版本的 SHA-256；其他版本从 npmmirror 与 nodejs.org 双源拉取 `SHASUMS256.txt` 交叉校验，不一致直接中止。
+- **完整性校验**：内置已知版本的 SHA-256；其他版本从 npmmirror 与 nodejs.org 双源拉取 `SHASUMS256.txt` 交叉校验，不一致直接中止。哈希用 .NET 计算，不依赖 `Get-FileHash`（该 cmdlet 在从 PowerShell 7 终端启动时会因 `PSModulePath` 冲突而不可用）。
+- **失败可区分**：下载失败与校验失败分开统计和提示，避免把"内容不可信"误报成"网络不通"。
 - **安装脚本白名单**：npm 安装时只允许 `dsh-subprocess-local`、`koffi`、`node-pty` 等必要包执行生命周期脚本，其余一律拒绝。
 - **原生依赖自检**：安装后实际加载 Koffi、真实 spawn 一个 Windows 伪终端；失败会自动 `npm rebuild`，仍失败才报错。
 - **镜像竞速与回退**：npm 官方源与国内镜像并发查询，镜像落后时改走官方源；断网但本地已有版本时降级为离线启动。
@@ -55,7 +56,7 @@
 - Windows 10 / 11，x64 或 ARM64
 - Windows PowerShell 5.1（系统自带）
 - 脚本所在目录必须可写：安装器会在同级创建 `dsh-runtime\`，放在 `Program Files` 等只读目录会失败
-- 能访问 npm registry 与 nodejs.org，或配置了可用的 `HTTPS_PROXY` / `HTTP_PROXY`
+- 能访问 npm registry 与 nodejs.org，或配置了可用的 `HTTPS_PROXY` / `HTTP_PROXY`（也读取 `ALL_PROXY`，但其中的 socks5 地址会被忽略）
 - 建议安装 Visual C++ 2015–2022 运行库；缺失时脚本会提示，原生模块自检也会给出明确错误
 
 ## 版本策略
@@ -67,8 +68,15 @@
 改完脚本先本地跑一遍校验，再同步 `使用说明.md` 里公布的 SHA-256：
 
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-installer.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-installer-functions.ps1
 
-CI（GitHub Actions）在每次 push / PR 时执行同一脚本：检查 UTF-8 BOM、CRLF、批处理头 ASCII、内嵌 PowerShell 语法，以及文档哈希是否与文件一致。
+第一个脚本检查静态不变量：UTF-8 BOM、CRLF、批处理头 ASCII、内嵌 PowerShell 语法，以及文档哈希是否与文件一致。
+
+第二个脚本把载荷载入内存后对纯函数做回归测试（显示宽度、版本门槛、代理解析、SHA-256、ZIP 完整性、哈希锚、互斥体命名、端口选择）。它**不联网、不安装任何东西**，可在离线机器上安全运行。
+
+CI（GitHub Actions）在每次 push / PR 时依次执行这两个脚本。
+
+退出码约定：`--help` 与正常流程返回 0；参数错误、安装失败、`--clean` 清理失败、`--create-shortcut` 创建快捷方式失败均返回 1。
 
 ## 详细文档
 
