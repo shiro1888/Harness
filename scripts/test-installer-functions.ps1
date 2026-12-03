@@ -106,27 +106,52 @@ $arch = Get-MachineArchitecture
 Check 'Get-MachineArchitecture returns x64 or arm64' ($arch -eq 'x64' -or $arch -eq 'arm64') $true
 
 # ---- proxy parsing -----------------------------------------------------
+# Clear with Remove-Item rather than [Environment]::SetEnvironmentVariable($name, $null):
+# on hardened/sandboxed hosts the managed call can silently leave the value in place.
+# Some hosts also inject both "HTTPS_PROXY" and "https_proxy" into the same block, so a
+# single removal only drops one of the two case variants - loop until the read is empty.
+function Reset-ProxyEnvironment {
+    $names = 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY'
+    for ($attempt = 0; $attempt -lt 4; $attempt++) {
+        $remaining = $false
+        foreach ($name in $names) {
+            if (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+                $remaining = $true
+            }
+        }
+        if (-not $remaining) { return }
+        foreach ($name in $names) {
+            foreach ($variant in @($name, $name.ToLowerInvariant())) {
+                Remove-Item -Path "Env:$variant" -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
 $savedProxy = @{}
 foreach ($name in 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY') {
     $savedProxy[$name] = [Environment]::GetEnvironmentVariable($name)
-    [Environment]::SetEnvironmentVariable($name, $null)
 }
 try {
+    Reset-ProxyEnvironment
     Check 'Get-EnvProxyArgument returns nothing without proxy' ((Get-EnvProxyArgument).Count) 0
 
     $env:HTTPS_PROXY = '127.0.0.1:7890'
     Check 'Get-EnvProxyArgument normalises a bare host:port' ((Get-EnvProxyArgument).Proxy.AbsoluteUri) 'http://127.0.0.1:7890/'
-    $env:HTTPS_PROXY = ''
+    Reset-ProxyEnvironment
 
     $env:HTTPS_PROXY = 'socks5://127.0.0.1:1080'
     Check 'Get-EnvProxyArgument ignores socks5' ((Get-EnvProxyArgument).Count) 0
-    $env:HTTPS_PROXY = ''
+    Reset-ProxyEnvironment
 
     $env:ALL_PROXY = 'http://10.0.0.1:8080'
     Check 'Get-EnvProxyArgument honours ALL_PROXY' ((Get-EnvProxyArgument).Proxy.AbsoluteUri) 'http://10.0.0.1:8080/'
 } finally {
+    Reset-ProxyEnvironment
     foreach ($name in 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY') {
-        [Environment]::SetEnvironmentVariable($name, $savedProxy[$name])
+        if (-not [string]::IsNullOrEmpty($savedProxy[$name])) {
+            Set-Item -Path "Env:$name" -Value $savedProxy[$name]
+        }
     }
 }
 
