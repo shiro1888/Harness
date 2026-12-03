@@ -34,8 +34,11 @@
 | `--clean` | 删除 `dsh-runtime`，下次运行重新部署 |
 | `--create-shortcut` | 在桌面创建快捷方式（可叠加 `--fast` / `--lan`） |
 | `--install-only` | 只安装并自检，不启动 Web 服务 |
+| `--no-pause` | 自动化脚本模式，运行完毕不等待回车 |
 | `--lang <zh\|en>` | 界面语言 |
 | `--help` | 完整参数说明 |
+
+别名：`--skip-check` = `--fast`、`--update` = `--reinstall`、`--reset` = `--clean`、`--shortcut` = `--create-shortcut`、`-h` = `--help`。
 
 ## 安全模型
 

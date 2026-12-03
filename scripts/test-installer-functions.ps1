@@ -105,6 +105,13 @@ Check 'Test-MinimumVersion rejects empty' (Test-MinimumVersion '' ([version]'24.
 $arch = Get-MachineArchitecture
 Check 'Get-MachineArchitecture returns x64 or arm64' ($arch -eq 'x64' -or $arch -eq 'arm64') $true
 
+# ---- localized display names -------------------------------------------
+# The internal source keys are Chinese; build them from code points so this
+# file stays pure ASCII (Windows PowerShell 5.1 reads BOM-less files as ANSI).
+$cnMirrorKey = [string][char]0x56FD + [string][char]0x5185 + ' npm ' + [string][char]0x955C + [string][char]0x50CF
+Check 'Get-DisplayName localises the CN mirror key' (Get-DisplayName $cnMirrorKey) 'npm Mirror (CN)'
+Check 'Get-DisplayName passes unknown values through' (Get-DisplayName 'custom-source') 'custom-source'
+
 # ---- proxy parsing -----------------------------------------------------
 # Clear with Remove-Item rather than [Environment]::SetEnvironmentVariable($name, $null):
 # on hardened/sandboxed hosts the managed call can silently leave the value in place.

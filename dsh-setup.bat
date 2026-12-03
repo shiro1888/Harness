@@ -159,6 +159,23 @@ function T {
     return $Zh
 }
 
+# 内部标识（Source/Name）用中文常量做键，便于在 Show-StatusCard 等处统一映射；
+# 但它们会被拼进进度提示，英文模式下必须先转成显示名，否则会出现
+# "Installing ... via 国内 npm 镜像" 这样的中英混排。
+function Get-DisplayName {
+    param([string]$Name)
+    switch ($Name) {
+        '国内 npm 镜像'   { return (T '国内 npm 镜像' 'npm Mirror (CN)') }
+        'npm 官方仓库'    { return (T 'npm 官方仓库' 'Official Registry') }
+        '本地极速模式'    { return (T '本地极速模式' 'Fast Local') }
+        '本地离线模式'    { return (T '本地离线模式' 'Local Offline') }
+        'Node.js 国内镜像' { return (T 'Node.js 国内镜像' 'Node.js CN Mirror') }
+        'Node.js 官方站'   { return (T 'Node.js 官方站' 'Node.js Official') }
+        '安装器内置版本'   { return (T '安装器内置版本' 'Built-in Version') }
+        default { return $Name }
+    }
+}
+
 try {
     $Host.UI.RawUI.WindowTitle = T 'DeepSeek Harness 一键部署管理器' 'DeepSeek Harness Deployment Manager'
     if ($Host.UI.RawUI.WindowSize.Width -lt 85) {
@@ -194,6 +211,7 @@ $KnownNodeArchiveHashes = @{
 $Global:SetupMutex = $null
 $Global:SkipFinalWait = $false
 $Global:SetupExitCode = 0
+$Global:LastNpmOutput = ''
 
 function Get-SetupMutexName {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -564,6 +582,27 @@ function Get-LocalLanIp {
     # NetTCPIP 模块在精简系统上可能不存在，因此下面按“NetTCPIP → .NET 网卡 → DNS”逐级回退。
     $virtualPattern = '(?i)(vEthernet|VirtualBox|VMware|WSL|Tailscale|ZeroTier|Hyper-V|Docker|Loopback|Teredo|ISATAP)'
 
+    # 多网卡机器（Wi-Fi + 有线 + VPN 同时在线）上，枚举顺序不可靠。先跟随
+    # 默认路由，那才是这台机器实际在用的出口网卡；Get-NetRoute 不可用时静默跳过。
+    try {
+        $defaultRoute = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop |
+            Sort-Object RouteMetric, InterfaceMetric |
+            Select-Object -First 1
+        if ($null -ne $defaultRoute) {
+            $routedCandidate = Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $defaultRoute.InterfaceIndex -ErrorAction Stop |
+                Where-Object {
+                    $_.IPAddress -notmatch '^(169\.254|127\.)' -and
+                    $_.PrefixOrigin -ne 'WellKnown' -and
+                    $_.AddressState -eq 'Preferred' -and
+                    $_.InterfaceAlias -notmatch $virtualPattern
+                } |
+                Select-Object -First 1
+            if ($null -ne $routedCandidate -and -not [string]::IsNullOrWhiteSpace($routedCandidate.IPAddress)) {
+                return $routedCandidate.IPAddress
+            }
+        }
+    } catch {}
+
     try {
         $candidate = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
             Where-Object {
@@ -656,14 +695,7 @@ function Show-StatusCard {
     Write-Host ('{0}{1}' -f $verText, (' ' * $verPad)) -ForegroundColor Cyan -NoNewline
     Write-Host (T '网络加速 ' 'Mirror   ') -ForegroundColor Gray -NoNewline
     Write-Host '❯ ' -ForegroundColor Cyan -NoNewline
-    $displaySource = switch ($MirrorSource) {
-        '国内 npm 镜像' { T '国内 npm 镜像' 'npm Mirror (CN)' }
-        'npm 官方仓库'  { T 'npm 官方仓库' 'Official Registry' }
-        '本地极速模式'  { T '本地极速模式' 'Fast Local' }
-        '本地离线模式'  { T '本地离线模式' 'Local Offline' }
-        default { $MirrorSource }
-    }
-    Write-Host ("{0}" -f $displaySource) -ForegroundColor Green
+    Write-Host ("{0}" -f (Get-DisplayName $MirrorSource)) -ForegroundColor Green
     Write-BoxFooter
     Write-Host ''
 }
@@ -1109,7 +1141,7 @@ function Get-LatestNodeRelease {
                 }
             }
         } catch {
-            Write-Notice (T ("无法读取{0}版本列表：{1}" -f $source.Name, $_.Exception.Message) ("Failed to read {0} versions: {1}" -f $source.Name, $_.Exception.Message))
+            Write-Notice (T ("无法读取{0}版本列表：{1}" -f (Get-DisplayName $source.Name), $_.Exception.Message) ("Failed to read {0} versions: {1}" -f (Get-DisplayName $source.Name), $_.Exception.Message))
         }
     }
 
@@ -1216,7 +1248,12 @@ function Invoke-SingleDownload {
     $curl = Get-CurlExecutable
     if ($null -ne $curl) {
         $isInteractive = ($env:DSH_SETUP_NONINTERACTIVE -ne '1')
-        $curlArguments = @('--location', '--fail', '--retry', '3', '--connect-timeout', '20')
+        # --speed-limit/--speed-time 用来给"连上了但几乎不动"的链路兜底：
+        # 只设 --connect-timeout 的话，服务器接受连接后不再吐数据会永久挂住，
+        # 机房里的半死网络很容易复现。低于 1 KB/s 持续 2 分钟才放弃，
+        # 不会误杀正常但慢速的下载。
+        $curlArguments = @('--location', '--fail', '--retry', '3', '--retry-delay', '2',
+            '--connect-timeout', '20', '--speed-limit', '1024', '--speed-time', '120')
         if ($isInteractive) {
             $curlArguments += '--progress-bar'
         } else {
@@ -1445,7 +1482,7 @@ function Install-PortableNode {
         if (Test-Path -LiteralPath $backupRoot) {
             Remove-Item -LiteralPath $backupRoot -Recurse -Force
         }
-        Write-Ok (T ("便携 Node.js {0} 安装完成（来源: {1}）" -f $version, $release.Name) ("Portable Node.js {0} installed (source: {1})" -f $version, $release.Name))
+        Write-Ok (T ("便携 Node.js {0} 安装完成（来源: {1}）" -f $version, (Get-DisplayName $release.Name)) ("Portable Node.js {0} installed (source: {1})" -f $version, (Get-DisplayName $release.Name)))
     } finally {
         if (Test-Path -LiteralPath $archivePath) {
             Remove-Item -LiteralPath $archivePath -Force
@@ -1520,10 +1557,15 @@ function Ensure-PortableNode {
 function Invoke-NpmWithOutput {
     param([string[]]$Arguments)
 
+    # 保留一份完整输出：失败时用来判断是哪一类错误（白名单拦截 / 网络 / 其他），
+    # 只把退出码抛给用户的话，遇到"上游新增带安装脚本的依赖"完全无法定位。
+    $collected = New-Object System.Text.StringBuilder
+    $Global:LastNpmOutput = ''
     $savedErrorAction = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
         & $NpmCmd @Arguments 2>&1 | ForEach-Object {
+            [void]$collected.AppendLine([string]$_)
             if ($Global:InPipeline) {
                 # npm 的行内输出统一挂到流水线左边框内，保持卡片视觉连续；
                 # 警告与错误按级别着色，避免淹没在 DarkGray 的细节里。
@@ -1541,6 +1583,7 @@ function Invoke-NpmWithOutput {
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $savedErrorAction
+        $Global:LastNpmOutput = $collected.ToString()
     }
     return [int]$code
 }
@@ -1679,19 +1722,28 @@ function Ensure-LatestDsh {
         if ($forceReinstall -and ($installed -eq $release.Latest)) {
             Write-Info (T ("强制重装模式：正在重新部署当前最新版本 {0}..." -f $release.Latest) ("Force reinstall: redeploying latest version {0}..." -f $release.Latest))
         } elseif ($null -eq $installed) {
-            Write-Info (T ("正在通过{0}安装 {1}，首次安装需拉取并配置依赖，请稍候..." -f $release.Source, $release.Latest) ("Installing {1} via {0}, please wait..." -f $release.Source, $release.Latest))
+            Write-Info (T ("正在通过{0}安装 {1}，首次安装需拉取并配置依赖，请稍候..." -f (Get-DisplayName $release.Source), $release.Latest) ("Installing {1} via {0}, please wait..." -f (Get-DisplayName $release.Source), $release.Latest))
         } else {
-            Write-Info (T ("正在通过{0}把版本从 {1} 更新至 {2}..." -f $release.Source, $installed, $release.Latest) ("Updating version from {1} to {2} via {0}..." -f $release.Source, $installed, $release.Latest))
+            Write-Info (T ("正在通过{0}把版本从 {1} 更新至 {2}..." -f (Get-DisplayName $release.Source), $installed, $release.Latest) ("Updating version from {1} to {2} via {0}..." -f (Get-DisplayName $release.Source), $installed, $release.Latest))
         }
 
         $swInstall = [Diagnostics.Stopwatch]::StartNew()
         $exitCode = Invoke-DshInstall -Version $release.Latest -Registry $release.Registry
-        if ($exitCode -ne 0 -and $release.FallbackRegistry -and $release.FallbackRegistry -ne $release.Registry) {
+        # 白名单拦截是依赖树本身的问题，换仓库重试只会再失败一次，直接跳过。
+        $allowListBlocked = ($Global:LastNpmOutput -match 'STRICTALLOWSCRIPTS|allowScripts|allow-scripts')
+        if ($exitCode -ne 0 -and -not $allowListBlocked -and $release.FallbackRegistry -and $release.FallbackRegistry -ne $release.Registry) {
             Write-Notice (T '国内镜像安装遇到异常，正在改用 npm 官方仓库自动重试...' 'Mirror install encountered an issue, retrying with official npm registry...')
             $exitCode = Invoke-DshInstall -Version $release.Latest -Registry $release.FallbackRegistry
+            $allowListBlocked = ($Global:LastNpmOutput -match 'STRICTALLOWSCRIPTS|allowScripts|allow-scripts')
         }
         $swInstall.Stop()
         if ($exitCode -ne 0) {
+            if ($allowListBlocked) {
+                # 把 npm 报出的包名原样带出来，用户/维护者才知道该核查谁。
+                $blockedNames = @([regex]::Matches($Global:LastNpmOutput, '(?m)^\s*npm error\s+(\S+@\S+)\s+\(') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+                $nameHint = if ($blockedNames.Count -gt 0) { $blockedNames -join ', ' } else { 'unknown' }
+                throw (T ("npm 安装被安装脚本白名单拦截：上游依赖新增了生命周期脚本，安装器按安全策略拒绝执行。涉及包：{0}。请核查这些包的来源与脚本内容，确认安全后把它们加入 dsh-setup.bat 的 `$AllowedInstallScripts 后重试。" -f $nameHint) ("npm install was blocked by the install-script allowlist: the upstream dependency tree added a lifecycle script and the installer refuses to run it. Packages: {0}. Verify their origin and script contents, then add them to `$AllowedInstallScripts in dsh-setup.bat and retry." -f $nameHint))
+            }
             throw (T ("npm 安装 dsh 失败，退出码：{0}" -f $exitCode) ("npm install dsh failed with exit code: {0}" -f $exitCode))
         }
         Write-TimedLine -Prefix "    ├─ " -Title (T ("拉取并安装核心组件 (v{0})" -f $release.Latest) ("Fetch and install core package (v{0})" -f $release.Latest)) -ElapsedMs $swInstall.ElapsedMilliseconds
@@ -1713,7 +1765,13 @@ function Ensure-LatestDsh {
     if ($cliLines.Count -eq 0) {
         throw (T 'dsh --version 没有返回版本号' 'dsh --version returned no version string.')
     }
-    $cliVersion = $cliLines[-1].Trim()
+    # 不要盲取最后一行：只要 dsh 在版本号前后打印任何提示（弃用警告、更新提醒），
+    # 末尾就不再是版本号。按语义找第一个形如 x.y.z 的行。
+    $versionLine = $cliLines | Where-Object { $_ -match '^[vV]?\d+\.\d+\.\d+([-+].*)?$' } | Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace($versionLine)) {
+        throw (T ("dsh --version 的输出里找不到版本号：{0}" -f $cliOutput) ("No version number found in dsh --version output: {0}" -f $cliOutput))
+    }
+    $cliVersion = ($versionLine.Trim() -replace '^[vV]', '')
     if ($cliVersion -ne $verifiedVersion) {
         throw (T ("dsh 命令版本校验失败，包版本 {0}，命令输出 {1}" -f $verifiedVersion, $cliVersion) ("dsh version check failed: package {0}, CLI output {1}" -f $verifiedVersion, $cliVersion))
     }
