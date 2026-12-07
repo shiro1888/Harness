@@ -577,10 +577,27 @@ function Start-WebHeartbeatPing {
     } catch {}
 }
 
+# 虚拟/隧道网卡识别：--lan 只能绑定手机可达的物理网卡，VPN 与虚拟化接口都要跳过。
+$Global:VirtualNicPattern = '(?i)(vEthernet|VirtualBox|VMware|WSL|Tailscale|ZeroTier|Hyper-V|Docker|Loopback|Teredo|ISATAP|WireGuard|OpenVPN|TAP-Windows|Sangfor|EasyConnect|AnyConnect)'
+
+function Test-VirtualNicName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    return ($Name -match $Global:VirtualNicPattern)
+}
+
 function Get-LocalLanIp {
-    # 选择局域网地址时要避开虚拟网卡：Hyper-V/WSL/Docker 等地址通常无法被手机访问。
+    # 选择局域网地址时要避开虚拟网卡：Hyper-V/WSL/Docker/VPN 的地址通常无法被手机访问。
     # NetTCPIP 模块在精简系统上可能不存在，因此下面按“NetTCPIP → .NET 网卡 → DNS”逐级回退。
-    $virtualPattern = '(?i)(vEthernet|VirtualBox|VMware|WSL|Tailscale|ZeroTier|Hyper-V|Docker|Loopback|Teredo|ISATAP)'
+
+    # Get-NetIPAddress 不返回网卡描述，别名又常是“以太网 2”这种通用名；
+    # 先用 Get-NetAdapter 按“名称 + 描述”找出虚拟/VPN 接口的索引，再按索引排除。
+    $virtualIndexes = @()
+    try {
+        $virtualIndexes = @(Get-NetAdapter -ErrorAction Stop |
+            Where-Object { Test-VirtualNicName ('{0} {1}' -f $_.Name, $_.InterfaceDescription) } |
+            Select-Object -ExpandProperty ifIndex)
+    } catch {}
 
     # 多网卡机器（Wi-Fi + 有线 + VPN 同时在线）上，枚举顺序不可靠。先跟随
     # 默认路由，那才是这台机器实际在用的出口网卡；Get-NetRoute 不可用时静默跳过。
@@ -594,7 +611,8 @@ function Get-LocalLanIp {
                     $_.IPAddress -notmatch '^(169\.254|127\.)' -and
                     $_.PrefixOrigin -ne 'WellKnown' -and
                     $_.AddressState -eq 'Preferred' -and
-                    $_.InterfaceAlias -notmatch $virtualPattern
+                    $_.InterfaceIndex -notin $virtualIndexes -and
+                    -not (Test-VirtualNicName $_.InterfaceAlias)
                 } |
                 Select-Object -First 1
             if ($null -ne $routedCandidate -and -not [string]::IsNullOrWhiteSpace($routedCandidate.IPAddress)) {
@@ -609,7 +627,8 @@ function Get-LocalLanIp {
                 $_.IPAddress -notmatch '^(169\.254|127\.)' -and
                 $_.PrefixOrigin -ne 'WellKnown' -and
                 $_.AddressState -eq 'Preferred' -and
-                $_.InterfaceAlias -notmatch $virtualPattern
+                $_.InterfaceIndex -notin $virtualIndexes -and
+                -not (Test-VirtualNicName $_.InterfaceAlias)
             } |
             Select-Object -First 1
         if ($null -ne $candidate -and -not [string]::IsNullOrWhiteSpace($candidate.IPAddress)) {
@@ -624,7 +643,7 @@ function Get-LocalLanIp {
             if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
             if ($nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback -or
                 $nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Tunnel) { continue }
-            if (('{0} {1}' -f $nic.Name, $nic.Description) -match $virtualPattern) { continue }
+            if (Test-VirtualNicName ('{0} {1}' -f $nic.Name, $nic.Description)) { continue }
 
             foreach ($address in $nic.GetIPProperties().UnicastAddresses) {
                 if ($address.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and

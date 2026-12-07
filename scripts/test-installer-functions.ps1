@@ -112,6 +112,15 @@ $cnMirrorKey = [string][char]0x56FD + [string][char]0x5185 + ' npm ' + [string][
 Check 'Get-DisplayName localises the CN mirror key' (Get-DisplayName $cnMirrorKey) 'npm Mirror (CN)'
 Check 'Get-DisplayName passes unknown values through' (Get-DisplayName 'custom-source') 'custom-source'
 
+# ---- virtual NIC classification ----------------------------------------
+Check 'Test-VirtualNicName flags WireGuard' (Test-VirtualNicName 'WireGuard Tunnel') $true
+Check 'Test-VirtualNicName flags OpenVPN TAP adapter' (Test-VirtualNicName 'TAP-Windows Adapter V9') $true
+Check 'Test-VirtualNicName flags Sangfor VPN' (Test-VirtualNicName 'Sangfor SSL VPN CS Support System VNIC') $true
+Check 'Test-VirtualNicName flags Hyper-V switch' (Test-VirtualNicName 'vEthernet (Default Switch)') $true
+Check 'Test-VirtualNicName keeps Wi-Fi' (Test-VirtualNicName 'Wi-Fi') $false
+Check 'Test-VirtualNicName keeps Ethernet' (Test-VirtualNicName 'Ethernet') $false
+Check 'Test-VirtualNicName handles empty' (Test-VirtualNicName '') $false
+
 # ---- proxy parsing -----------------------------------------------------
 # Clear with Remove-Item rather than [Environment]::SetEnvironmentVariable($name, $null):
 # on hardened/sandboxed hosts the managed call can silently leave the value in place.
