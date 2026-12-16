@@ -101,6 +101,18 @@ Check 'Test-MinimumVersion rejects older' (Test-MinimumVersion 'v24.8.0' ([versi
 Check 'Test-MinimumVersion rejects junk' (Test-MinimumVersion 'banana' ([version]'24.9.0')) $false
 Check 'Test-MinimumVersion rejects empty' (Test-MinimumVersion '' ([version]'24.9.0')) $false
 
+# ---- Node version range (engines.node: ^24.22.3 || >=26.13.1) ----------
+Check 'Supported Node accepts 24.22.3' (Test-SupportedNodeVersion 'v24.22.3') $true
+Check 'Supported Node accepts 24.24.0' (Test-SupportedNodeVersion 'v24.24.0') $true
+Check 'Supported Node accepts 26.13.1' (Test-SupportedNodeVersion 'v26.13.1') $true
+Check 'Supported Node accepts 26.15.0' (Test-SupportedNodeVersion 'v26.15.0') $true
+Check 'Supported Node rejects 24.21.0' (Test-SupportedNodeVersion 'v24.21.0') $false
+Check 'Supported Node rejects 24.9.0' (Test-SupportedNodeVersion 'v24.9.0') $false
+Check 'Supported Node rejects 25.x' (Test-SupportedNodeVersion 'v25.9.0') $false
+Check 'Supported Node rejects 26.13.0' (Test-SupportedNodeVersion 'v26.13.0') $false
+Check 'Supported Node rejects junk' (Test-SupportedNodeVersion 'banana') $false
+Check 'Supported Node rejects empty' (Test-SupportedNodeVersion '') $false
+
 # ---- architecture ------------------------------------------------------
 $arch = Get-MachineArchitecture
 Check 'Get-MachineArchitecture returns x64 or arm64' ($arch -eq 'x64' -or $arch -eq 'arm64') $true
@@ -215,9 +227,9 @@ try {
 }
 
 # ---- built-in trust anchor --------------------------------------------
-$anchor = Get-NodeArchiveHash -Version 'v24.21.0' -ArchiveName 'node-v24.21.0-win-x64.zip'
+$anchor = Get-NodeArchiveHash -Version 'v26.15.0' -ArchiveName 'node-v26.15.0-win-x64.zip'
 Check 'Built-in Node hash is treated as verified' $anchor.Verified $true
-Check 'Built-in Node hash matches the published value' $anchor.Hash '158f7685b44de51f6c0df1d153526cbcd3e1bc739a8dfc607721cef75de9e541'
+Check 'Built-in Node hash matches the published value' $anchor.Hash '879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53'
 
 # ---- single-instance mutex naming -------------------------------------
 $mutexName = Get-SetupMutexName

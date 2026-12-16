@@ -195,16 +195,18 @@ $DshCmd = Join-Path $NodeRoot 'dsh.cmd'
 $DshManifest = Join-Path $NodeRoot 'node_modules\@deepseek-ai\dsh\package.json'
 $NpmConfig = Join-Path $RuntimeRoot 'installer.npmrc'
 $NpmCache = Join-Path $RuntimeRoot 'npm-cache'
-$FallbackNodeVersion = 'v24.21.0'
+$FallbackNodeVersion = 'v26.15.0'
 $AllowedInstallScripts = '@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs'
-# 与当前 @deepseek-ai/dsh latest 的 engines.node 对齐；上游提高门槛时需同步更新。
-$MinimumNodeVersion = [version]'24.9.0'
+# 与当前 @deepseek-ai/dsh latest（0.3.0-rc.3）的 engines.node 对齐：^24.22.3 || >=26.13.1。
+# 上游提高门槛时需同步更新 Test-SupportedNodeVersion 与下面这段说明。
+$MinimumNode24Version = [version]'24.22.3'
+$MinimumNode26Version = [version]'26.13.1'
 $MinimumNpmVersion = [version]'11.16.0'
 # 已知版本的兜底哈希：当 npmmirror 与 nodejs.org 的 SHASUMS256.txt 都暂时不可达时，
 # 仍能对安装器内置的 fallback 版本做完整性校验。新增 fallback 版本时同步补一行。
 $KnownNodeArchiveHashes = @{
-    'node-v24.21.0-win-x64.zip'   = '158f7685b44de51f6c0df1d153526cbcd3e1bc739a8dfc607721cef75de9e541'
-    'node-v24.21.0-win-arm64.zip' = '8779b1bde1d39f8d420e3b57aa657b39891af434d3de44a919044cec06785921'
+    'node-v26.15.0-win-x64.zip'   = '879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53'
+    'node-v26.15.0-win-arm64.zip' = 'bc314197252db356d936f0e3d9c5e6f7fe3440769d1e34360994dae99cbdf32b'
 }
 
 # 单实例锁：两个安装器同时操作同一个 dsh-runtime 会互相移动/删除运行时。
@@ -1148,7 +1150,7 @@ function Get-LatestNodeRelease {
             $releases = Invoke-RestMethod -Uri $source.Index -TimeoutSec 15 -Headers @{ 'User-Agent' = 'deepseek-harness-windows-installer' } @proxyArgument
             $release = $null
             foreach ($candidate in $releases) {
-                if ($candidate.lts -and ($candidate.files -contains $requiredFile) -and (Test-MinimumVersion ([string]$candidate.version) $MinimumNodeVersion)) {
+                if ($candidate.lts -and ($candidate.files -contains $requiredFile) -and (Test-SupportedNodeVersion ([string]$candidate.version))) {
                     $release = $candidate
                     break
                 }
@@ -1181,6 +1183,20 @@ function Test-MinimumVersion {
     $parsed = $null
     if (-not [version]::TryParse($clean, [ref]$parsed)) { return $false }
     return ($parsed -ge $Minimum)
+}
+
+# 上游 @deepseek-ai/dsh 的 engines.node 是区间而不是下限：
+# 0.3.0-rc.3 起为 "^24.22.3 || >=26.13.1"，即 24.22.3–24.x 或 26.13.1 以上，
+# 25.x 不在范围内。只比大小会把 24.9–24.22 的旧运行时误判为可用。
+function Test-SupportedNodeVersion {
+    param([string]$Actual)
+    if ([string]::IsNullOrWhiteSpace($Actual)) { return $false }
+    $clean = ($Actual.Trim() -replace '^[vV]', '')
+    $parsed = $null
+    if (-not [version]::TryParse($clean, [ref]$parsed)) { return $false }
+    if ($parsed.Major -eq 24) { return ($parsed -ge $MinimumNode24Version) }
+    if ($parsed.Major -ge 26) { return ($parsed -ge $MinimumNode26Version) }
+    return $false
 }
 
 function Get-NodeArchiveHash {
@@ -1548,12 +1564,12 @@ function Ensure-PortableNode {
         try {
             $version = (& $NodeExe --version 2>&1 | Out-String).Trim()
             $npmVer = (& $NpmCmd --version 2>&1 | Out-String).Trim()
-            if (($version -match '^v\d+\.\d+\.\d+$') -and (Test-MinimumVersion $version $MinimumNodeVersion) -and (Test-MinimumVersion $npmVer $MinimumNpmVersion)) {
+            if (($version -match '^v\d+\.\d+\.\d+$') -and (Test-SupportedNodeVersion $version) -and (Test-MinimumVersion $npmVer $MinimumNpmVersion)) {
                 $swNode.Stop()
                 Write-TimedLine -Prefix "  ● [1/3] " -Title (T ("便携 Node.js 运行时就绪 ({0} {1})" -f $version, $architecture) ("Portable Node.js runtime ready ({0} {1})" -f $version, $architecture)) -ElapsedMs $swNode.ElapsedMilliseconds
                 return [pscustomobject]@{ Version = $version; Architecture = $architecture }
             }
-            Write-Notice (T ("现有便携运行时低于 dsh 要求（Node >= {0}，npm >= {1}），正在自动重建。" -f $MinimumNodeVersion, $MinimumNpmVersion) ("Existing portable runtime is below dsh requirements (Node >= {0}, npm >= {1}); rebuilding automatically." -f $MinimumNodeVersion, $MinimumNpmVersion))
+            Write-Notice (T ("现有便携运行时低于 dsh 要求（Node ^24.22.3 或 >=26.13.1，npm >= {0}），正在自动重建。" -f $MinimumNpmVersion) ("Existing portable runtime is below dsh requirements (Node ^24.22.3 or >=26.13.1, npm >= {0}); rebuilding automatically." -f $MinimumNpmVersion))
         } catch {
             Write-Notice (T '现有便携 Node.js 无法运行，正在自动重新准备。' 'Existing portable Node.js failed to run, re-preparing automatically.')
         }
@@ -1563,8 +1579,8 @@ function Ensure-PortableNode {
     $swNode.Stop()
     $version = (& $NodeExe --version 2>&1 | Out-String).Trim()
     $npmVer = (& $NpmCmd --version 2>&1 | Out-String).Trim()
-    if (-not (Test-MinimumVersion $version $MinimumNodeVersion)) {
-        throw (T ("便携 Node.js 版本仍低于 dsh 要求（需要 >= {0}，实际 {1}）。" -f $MinimumNodeVersion, $version) ("Portable Node.js is still below dsh requirements (need >= {0}, got {1})." -f $MinimumNodeVersion, $version))
+    if (-not (Test-SupportedNodeVersion $version)) {
+        throw (T ("便携 Node.js 版本不符合 dsh 要求（需要 ^24.22.3 或 >=26.13.1，实际 {0}）。" -f $version) ("Portable Node.js version does not satisfy dsh requirements (need ^24.22.3 or >=26.13.1, got {0})." -f $version))
     }
     if (-not (Test-MinimumVersion $npmVer $MinimumNpmVersion)) {
         throw (T ("便携 npm 版本仍低于依赖白名单要求（需要 >= {0}，实际 {1}）。" -f $MinimumNpmVersion, $npmVer) ("Portable npm is still below the allow-scripts requirement (need >= {0}, got {1})." -f $MinimumNpmVersion, $npmVer))
