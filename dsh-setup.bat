@@ -197,7 +197,7 @@ $NpmConfig = Join-Path $RuntimeRoot 'installer.npmrc'
 $NpmCache = Join-Path $RuntimeRoot 'npm-cache'
 $FallbackNodeVersion = 'v26.15.0'
 $AllowedInstallScripts = '@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs'
-# 与当前 @deepseek-ai/dsh latest（0.3.0-rc.3）的 engines.node 对齐：^24.22.3 || >=26.13.1。
+# 与当前 @deepseek-ai/dsh latest 的 engines.node 对齐：^24.22.3 || >=26.13.1。
 # 上游提高门槛时需同步更新 Test-SupportedNodeVersion 与下面这段说明。
 $MinimumNode24Version = [version]'24.22.3'
 $MinimumNode26Version = [version]'26.13.1'
