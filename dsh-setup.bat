@@ -13,6 +13,7 @@ set "DSH_SETUP_HELP="
 set "DSH_SETUP_LAN="
 set "DSH_SETUP_PORT="
 set "DSH_SETUP_LANG="
+set "DSH_SETUP_VERSION="
 set "DSH_SETUP_BAD_ARG="
 set "DSH_SETUP_ARG_CODE="
 
@@ -39,6 +40,7 @@ if /I "%~1"=="--help"            set "DSH_SETUP_HELP=1" & shift & goto parse_arg
 if /I "%~1"=="-h"                set "DSH_SETUP_HELP=1" & shift & goto parse_arguments
 if /I "%~1"=="--port"            goto parse_port
 if /I "%~1"=="--lang"            goto parse_lang
+if /I "%~1"=="--version"         goto parse_version
 if not defined DSH_SETUP_BAD_ARG set "DSH_SETUP_BAD_ARG=%~1"
 shift
 goto parse_arguments
@@ -77,6 +79,25 @@ if "%_val:~0,1%"=="-" (
     goto parse_arguments
 )
 set "DSH_SETUP_LANG=%~2"
+shift
+shift
+goto parse_arguments
+
+:parse_version
+set "_val=%~2"
+if "%~2"=="" (
+    if not defined DSH_SETUP_BAD_ARG set "DSH_SETUP_BAD_ARG=%~1"
+    if not defined DSH_SETUP_ARG_CODE set "DSH_SETUP_ARG_CODE=version-missing-value"
+    shift
+    goto parse_arguments
+)
+if "%_val:~0,1%"=="-" (
+    if not defined DSH_SETUP_BAD_ARG set "DSH_SETUP_BAD_ARG=%~1"
+    if not defined DSH_SETUP_ARG_CODE set "DSH_SETUP_ARG_CODE=version-missing-value"
+    shift
+    goto parse_arguments
+)
+set "DSH_SETUP_VERSION=%~2"
 shift
 shift
 goto parse_arguments
@@ -169,6 +190,7 @@ function Get-DisplayName {
         'npm 官方仓库'    { return (T 'npm 官方仓库' 'Official Registry') }
         '本地极速模式'    { return (T '本地极速模式' 'Fast Local') }
         '本地离线模式'    { return (T '本地离线模式' 'Local Offline') }
+        '版本锁定'        { return (T '版本锁定' 'Pinned Version') }
         'Node.js 国内镜像' { return (T 'Node.js 国内镜像' 'Node.js CN Mirror') }
         'Node.js 官方站'   { return (T 'Node.js 官方站' 'Node.js Official') }
         '安装器内置版本'   { return (T '安装器内置版本' 'Built-in Version') }
@@ -814,6 +836,7 @@ function Show-Help {
     Write-Host (T '  │    --install-only        仅安装与自检依赖，不启动服务' '  │    --install-only        Install and probe, do not start web') -ForegroundColor Gray
     Write-Host (T '  │    --fast, --skip-check  极速模式：跳过版本检查秒启本地' '  │    --fast, --skip-check  Fast mode: skip check, launch local') -ForegroundColor Gray
     Write-Host (T '  │    --reinstall, --update 强制重装：重拉核心包并自检依赖' '  │    --reinstall, --update Reinstall: refetch core & probe') -ForegroundColor Gray
+    Write-Host (T '  │    --version <x.y.z>    锁定 dsh 版本（默认跟随 latest）' '  │    --version <x.y.z>    Pin dsh version (default: latest)') -ForegroundColor Gray
     Write-Host (T '  │    --clean, --reset      清理并重置便携目录 (dsh-runtime)' '  │    --clean, --reset      Clean portable runtime directory') -ForegroundColor Gray
     Write-Host (T '  │    --create-shortcut     创建桌面快捷方式 (--shortcut)' '  │    --create-shortcut     Create shortcut (--shortcut)') -ForegroundColor Gray
     Write-Host (T '  │    --port <端口号>       指定 Web 端口（默认 3080；仅默认端口被占用时顺延）' '  │    --port <number>       Set web port (default 3080; auto only when omitted)') -ForegroundColor Gray
@@ -1045,8 +1068,82 @@ function Invoke-ParallelRegistryQuery {
     }
 }
 
+function Get-NormalizedDshVersion {
+    param([string]$Version)
+    if ([string]::IsNullOrWhiteSpace($Version)) { return $null }
+    $clean = ($Version.Trim() -replace '^[vV]', '')
+    if ($clean -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') { return $null }
+    return $clean
+}
+
+function Resolve-DshVersionSource {
+    param([string]$Version)
+
+    # 版本锁定只认精确版本号：镜像优先（国内更快），其次官方仓库；
+    # 镜像命中时保留官方作为安装失败后的回退源。
+    $sources = @(
+        [pscustomobject]@{
+            Name = '国内 npm 镜像'
+            Registry = 'https://registry.npmmirror.com'
+            FallbackRegistry = 'https://registry.npmjs.org'
+        },
+        [pscustomobject]@{
+            Name = 'npm 官方仓库'
+            Registry = 'https://registry.npmjs.org'
+            FallbackRegistry = $null
+        }
+    )
+
+    foreach ($source in $sources) {
+        try {
+            $proxyArgument = Get-EnvProxyArgument
+            $meta = Invoke-RestMethod -Uri ("{0}/@deepseek-ai%2Fdsh/{1}" -f $source.Registry, $Version) -TimeoutSec 8 -Headers @{ Accept = 'application/vnd.npm.install-v1+json' } @proxyArgument
+            if ([string]$meta.version -eq $Version) {
+                return [pscustomobject]@{
+                    Name = $source.Name
+                    Registry = $source.Registry
+                    FallbackRegistry = $source.FallbackRegistry
+                }
+            }
+        } catch {}
+    }
+    return $null
+}
+
 function Get-LatestDshRelease {
     param([string]$InstalledVersion)
+
+    # 0. 指定了 --version 时只认该版本：本地已满足且未要求重装时直接跳过网络。
+    if (-not [string]::IsNullOrWhiteSpace($env:DSH_SETUP_VERSION)) {
+        $pinned = Get-NormalizedDshVersion $env:DSH_SETUP_VERSION
+        if ([string]::IsNullOrWhiteSpace($pinned)) {
+            throw (T ("版本参数格式无效：{0}" -f $env:DSH_SETUP_VERSION) ("Invalid version option: {0}" -f $env:DSH_SETUP_VERSION))
+        }
+        $hasPinnedLocal = (-not [string]::IsNullOrWhiteSpace($InstalledVersion) -and $InstalledVersion -eq $pinned -and (Test-Path -LiteralPath $DshCmd -PathType Leaf))
+        if ($hasPinnedLocal -and $env:DSH_SETUP_REINSTALL -ne '1') {
+            Write-Info (T ("已锁定版本 {0}，本地已安装该版本，跳过在线检查。" -f $pinned) ("Version pinned to {0}; local install already matches, skipping online check." -f $pinned))
+            return [pscustomobject]@{
+                Latest = $pinned
+                Registry = $null
+                Source = '版本锁定'
+                FallbackRegistry = $null
+                Skipped = $true
+            }
+        }
+
+        $source = Resolve-DshVersionSource -Version $pinned
+        if ($null -ne $source) {
+            Write-Ok (T ("已锁定版本 {0}（来源：{1}）" -f $pinned, (Get-DisplayName $source.Name)) ("Version pinned to {0} (source: {1})" -f $pinned, (Get-DisplayName $source.Name)))
+            return [pscustomobject]@{
+                Latest = $pinned
+                Registry = $source.Registry
+                Source = $source.Name
+                FallbackRegistry = $source.FallbackRegistry
+                Skipped = $false
+            }
+        }
+        throw (T ("无法在 npm 官方仓库或国内镜像找到版本 {0}，或当前网络无法访问仓库。请核对版本号后重试。" -f $pinned) ("Cannot find version {0} in npm official registry or CN mirror, or the network is unreachable. Check the version and retry." -f $pinned))
+    }
 
     # 1. 如果用户指定了 --fast 或 --skip-check，且本地已有正常运行版本，直接跳过网络检查
     if ($env:DSH_SETUP_FAST -eq '1') {
@@ -1652,6 +1749,8 @@ function Invoke-DshInstall {
 }
 
 function Invoke-DshRebuild {
+    param([string]$Registry = '')
+
     $arguments = @(
         '--userconfig', $NpmConfig,
         '--cache', $NpmCache,
@@ -1662,6 +1761,9 @@ function Invoke-DshRebuild {
         '--no-fund',
         '--no-audit'
     )
+    if (-not [string]::IsNullOrWhiteSpace($Registry)) {
+        $arguments += "--registry=$Registry"
+    }
 
     return (Invoke-NpmWithOutput -Arguments $arguments)
 }
@@ -1816,7 +1918,11 @@ function Ensure-LatestDsh {
     $runtimeProbe = Test-DshRuntimeDependencies
     if (-not $runtimeProbe.Ok) {
         Write-Notice (T ("运行依赖自检未通过，正在尝试自动修复：{0}" -f $runtimeProbe.Message) ("Runtime probe failed, attempting automatic repair: {0}" -f $runtimeProbe.Message))
-        $rebuildExit = Invoke-DshRebuild
+        $rebuildExit = Invoke-DshRebuild -Registry $release.Registry
+        if ($rebuildExit -ne 0 -and -not [string]::IsNullOrWhiteSpace($release.FallbackRegistry) -and $release.FallbackRegistry -ne $release.Registry) {
+            Write-Notice (T '依赖修复在首选仓库失败，正在改用备用仓库重试...' 'Dependency repair failed on the preferred registry; retrying with fallback...')
+            $rebuildExit = Invoke-DshRebuild -Registry $release.FallbackRegistry
+        }
         if ($rebuildExit -ne 0) {
             throw (T ("dsh 依赖修复失败，npm 退出码：{0}" -f $rebuildExit) ("dsh dependency repair failed, npm exit code: {0}" -f $rebuildExit))
         }
@@ -1911,6 +2017,9 @@ function Main {
             'lang-missing-value' {
                 throw (T ("参数 {0} 后面需要跟语言选项 zh 或 en，例如 --lang en。" -f $env:DSH_SETUP_BAD_ARG) ("Option {0} requires a language option (zh or en), e.g. --lang en." -f $env:DSH_SETUP_BAD_ARG))
             }
+            'version-missing-value' {
+                throw (T ("参数 {0} 后面需要跟一个版本号，例如 --version 0.4.0-rc.1。" -f $env:DSH_SETUP_BAD_ARG) ("Option {0} requires a version number, e.g. --version 0.4.0-rc.1." -f $env:DSH_SETUP_BAD_ARG))
+            }
             default {
                 throw (T ("不支持的参数：{0}。请使用 --help 查看支持的完整参数列表。" -f $env:DSH_SETUP_BAD_ARG) ("Unsupported parameter: {0}. Use --help for full options." -f $env:DSH_SETUP_BAD_ARG))
             }
@@ -1924,6 +2033,13 @@ function Main {
     }
     if (-not [string]::IsNullOrWhiteSpace($env:DSH_SETUP_LANG) -and $env:DSH_SETUP_LANG -ne 'zh' -and $env:DSH_SETUP_LANG -ne 'en') {
         throw (T "语言参数仅支持 zh 或 en：$($env:DSH_SETUP_LANG)" "Language parameter only supports zh or en: $($env:DSH_SETUP_LANG)")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:DSH_SETUP_VERSION)) {
+        $normalizedDshVersion = Get-NormalizedDshVersion $env:DSH_SETUP_VERSION
+        if ([string]::IsNullOrWhiteSpace($normalizedDshVersion)) {
+            throw (T ("版本参数格式无效：{0}（示例：0.4.0-rc.1）" -f $env:DSH_SETUP_VERSION) ("Invalid version option: {0} (example: 0.4.0-rc.1)" -f $env:DSH_SETUP_VERSION))
+        }
+        $env:DSH_SETUP_VERSION = $normalizedDshVersion
     }
 
     if (-not (Enter-SetupMutex)) {

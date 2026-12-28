@@ -113,6 +113,16 @@ Check 'Supported Node rejects 26.13.0' (Test-SupportedNodeVersion 'v26.13.0') $f
 Check 'Supported Node rejects junk' (Test-SupportedNodeVersion 'banana') $false
 Check 'Supported Node rejects empty' (Test-SupportedNodeVersion '') $false
 
+# ---- --version normalization -------------------------------------------
+Check 'NormalizedDshVersion accepts stable version' (Get-NormalizedDshVersion '0.4.0') '0.4.0'
+Check 'NormalizedDshVersion strips leading v' (Get-NormalizedDshVersion 'v0.4.0-rc.1') '0.4.0-rc.1'
+Check 'NormalizedDshVersion accepts dotted prerelease' (Get-NormalizedDshVersion '0.4.0-rc.1') '0.4.0-rc.1'
+Check 'NormalizedDshVersion accepts hyphenated prerelease' (Get-NormalizedDshVersion '1.0.0-beta-1') '1.0.0-beta-1'
+Check 'NormalizedDshVersion rejects partial version' (Get-NormalizedDshVersion '1.2') $null
+Check 'NormalizedDshVersion rejects range' (Get-NormalizedDshVersion '>=0.4.0') $null
+Check 'NormalizedDshVersion rejects metacharacters' (Get-NormalizedDshVersion '0.4.0;whoami') $null
+Check 'NormalizedDshVersion rejects empty' (Get-NormalizedDshVersion '') $null
+
 # ---- architecture ------------------------------------------------------
 $arch = Get-MachineArchitecture
 Check 'Get-MachineArchitecture returns x64 or arm64' ($arch -eq 'x64' -or $arch -eq 'arm64') $true
