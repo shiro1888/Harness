@@ -7,7 +7,7 @@
 ## 它做了什么
 
 - **便携 Node.js**：下载官方 zip 解压到 `dsh-runtime\node`，不替换系统 Node，不改系统环境变量。
-- **完整性校验**：内置已知版本的 SHA-256；其他版本从 npmmirror 与 nodejs.org 双源拉取 `SHASUMS256.txt` 校验（双源不一致直接中止，单源可用时采信该源，两源均不可达时告警并退化为仅校验 ZIP 结构）。哈希与解压均直接使用 .NET（`SHA256` / `ZipFile`），不依赖 `Get-FileHash` 或 `Expand-Archive`（两者在从 PowerShell 7 终端启动时会因 `PSModulePath` 冲突而不可用）。
+- **完整性校验**：内置已知版本的 SHA-256；其他版本从 npmmirror 与 nodejs.org 双源拉取 `SHASUMS256.txt` 校验（双源不一致直接中止，单源可用时采信该源，两源均不可达时告警并退化为仅校验 ZIP 结构）。哈希与解压均直接使用 .NET（`SHA256` / `ZipFile`，并对压缩包条目逐项校验路径以防 Zip-Slip），不依赖 `Get-FileHash` 或 `Expand-Archive`，以避免跨 PowerShell 版本启动时的模块加载冲突。
 - **失败可区分**：下载失败与校验失败分开统计和提示，避免把"内容不可信"误报成"网络不通"。
 - **安装脚本白名单**：npm 安装时启用严格模式，只允许 `@deepseek-ai/dsh-subprocess-local`、`koffi`、`node-pty`、`@google/genai`、`protobufjs` 执行生命周期脚本，其余一律拒绝。
 - **原生依赖自检**：安装后实际加载 Koffi、真实 spawn 一个 Windows 伪终端；失败会自动 `npm rebuild`，仍失败才报错。
@@ -60,7 +60,7 @@
 - Windows 10 / 11，x64 或 ARM64
 - Windows PowerShell 5.1（系统自带）
 - 脚本所在目录必须可写：安装器会在同级创建 `dsh-runtime\`，放在 `Program Files` 等只读目录会失败
-- 能访问 npm registry / nodejs.org（或国内镜像 `npmmirror`），或配置了可用的 `HTTPS_PROXY` / `HTTP_PROXY`（支持 `http://user:pass@host:port` 认证；也读取 `ALL_PROXY`，但 `.NET` 路径会忽略其中的 socks5 地址）
+- 能访问 npm registry / nodejs.org（或国内镜像 `npmmirror`），或配置了可用的 `HTTPS_PROXY` / `HTTP_PROXY`（支持 `http://user:pass@host:port` 认证；也读取 `ALL_PROXY`——`.NET` 路径会忽略其中的 socks5 地址——和 `NO_PROXY`，不含 CIDR 网段）
 - 运行时自动校验 Node.js（`^24.22.3 || >=26.13.1`）与 npm（`>= 11.16.0`）；建议安装对应架构的 Visual C++ 2015–2022 运行库（x64 / ARM64，脚本按原生 64 位环境检测并在缺失时给出对应下载链接）
 
 ## 版本策略

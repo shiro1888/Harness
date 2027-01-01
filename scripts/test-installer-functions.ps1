@@ -202,11 +202,13 @@ function Invoke-BatchCli {
         [string]$BatchPath,
         [string]$RawArguments,
         [hashtable]$EnvOverrides = @{},
-        [string[]]$ClearEnv = @()
+        [string[]]$ClearEnv = @(),
+        [switch]$EnableDelayedExpansion
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = 'cmd.exe'
-    $psi.Arguments = '/d /c ""' + $BatchPath + '" ' + $RawArguments + '"'
+    $cmdFlags = if ($EnableDelayedExpansion) { '/d /V:ON /c' } else { '/d /c' }
+    $psi.Arguments = $cmdFlags + ' ""' + $BatchPath + '" ' + $RawArguments + '"'
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
@@ -220,7 +222,7 @@ function Invoke-BatchCli {
             $psi.EnvironmentVariables.Remove($k)
         }
     }
-    $psi.EnvironmentVariables['DSH_SETUP_NONINTERACTIVE'] = '1'
+    # dsh-setup.bat clears all DSH_SETUP_* env vars at startup; pass --no-pause for non-interactive runs.
     foreach ($k in $EnvOverrides.Keys) {
         $psi.EnvironmentVariables[$k] = [string]$EnvOverrides[$k]
     }
@@ -458,6 +460,33 @@ try {
         $gpEmptyUser = $script:gpEmptyResult
         Check 'Get-WebProxyParameters does not throw on empty username' $gpEmptyThrew $false
         Check 'Get-WebProxyParameters keeps proxy URI on empty username' ($null -ne $gpEmptyUser -and $gpEmptyUser.Proxy.AbsoluteUri -ceq 'http://proxy.example:8080/') $true
+        # NO_PROXY bypass rules via Add-NoProxyBypassRules / New-EnvWebProxy
+        $savedNoProxy = @()
+        foreach ($entry in [Environment]::GetEnvironmentVariables('Process').GetEnumerator()) {
+            if (([string]$entry.Key).ToUpperInvariant() -eq 'NO_PROXY') {
+                $savedNoProxy += [pscustomobject]@{ Name = [string]$entry.Key; Value = [string]$entry.Value }
+            }
+        }
+        try {
+            foreach ($variant in @('NO_PROXY', 'no_proxy')) {
+                Remove-Item -Path "Env:$variant" -ErrorAction SilentlyContinue
+            }
+            $env:NO_PROXY = 'localhost,127.0.0.1,.example.com'
+            $npProxy = New-EnvWebProxy -ProxyUri ([Uri]'http://proxy.invalid:8080')
+            Check 'New-EnvWebProxy NO_PROXY bypasses localhost' ($npProxy.IsBypassed([Uri]'http://localhost/x')) $true
+            Check 'New-EnvWebProxy NO_PROXY bypasses 127.0.0.1' ($npProxy.IsBypassed([Uri]'http://127.0.0.1:3080/x')) $true
+            Check 'New-EnvWebProxy NO_PROXY bypasses .example.com' ($npProxy.IsBypassed([Uri]'https://api.example.com/x')) $true
+            Check 'New-EnvWebProxy NO_PROXY does not bypass other.org' ($npProxy.IsBypassed([Uri]'https://other.org/x')) $false
+        } finally {
+            foreach ($variant in @('NO_PROXY', 'no_proxy')) {
+                Remove-Item -Path "Env:$variant" -ErrorAction SilentlyContinue
+            }
+            foreach ($entry in $savedNoProxy) {
+                if ($null -ne $entry -and -not [string]::IsNullOrEmpty($entry.Value)) {
+                    Set-Item -Path "Env:$($entry.Name)" -Value $entry.Value
+                }
+            }
+        }
     } finally {
         Restore-ProxyEnvironment $savedProxy
     }
@@ -519,6 +548,38 @@ try {
     Check 'Test-ZipArchive rejects an EOCD that is not at end of file' (Test-ZipArchive -Path $midEocdPath) $false
 
     Check 'Test-ZipArchive rejects a missing file' (Test-ZipArchive -Path (Join-Path $temp 'missing.zip')) $false
+
+    # ---- safe zip extraction (Zip Slip defense-in-depth) ---------------
+    $safeExtractDir = Join-Path $temp 'safe-extract'
+    Expand-ZipArchiveSafely -ArchivePath $goodZip -DestinationPath $safeExtractDir
+    Check 'Expand-ZipArchiveSafely extracts valid archive' (Test-Path -LiteralPath (Join-Path $safeExtractDir 'payload.txt') -PathType Leaf) $true
+
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $slipParent = Join-Path $temp 'zip-slip'
+    $slipDest = Join-Path $slipParent 'dest'
+    New-Item -ItemType Directory -Path $slipDest -Force | Out-Null
+
+    foreach ($slipCase in @(
+        @{ Name = 'parent traversal'; Zip = (Join-Path $slipParent 'slip-parent.zip'); Entry = '../escaped.txt'; Escaped = (Join-Path $slipParent 'escaped.txt') },
+        @{ Name = 'sibling prefix';   Zip = (Join-Path $slipParent 'slip-sibling.zip'); Entry = '../dest-evil/pwn.txt'; Escaped = (Join-Path $slipParent 'dest-evil\pwn.txt') }
+    )) {
+        $fs = $null
+        $za = $null
+        try {
+            $fs = [IO.File]::Open($slipCase.Zip, [IO.FileMode]::Create)
+            $za = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create)
+            $entry = $za.CreateEntry($slipCase.Entry)
+            $writer = New-Object IO.StreamWriter($entry.Open())
+            try { $writer.Write('bad') } finally { $writer.Dispose() }
+        } finally {
+            if ($null -ne $za) { $za.Dispose() }
+            if ($null -ne $fs) { $fs.Dispose() }
+        }
+        $slipThrew = Test-Throws { Expand-ZipArchiveSafely -ArchivePath $slipCase.Zip -DestinationPath $slipDest }
+        Check ("Expand-ZipArchiveSafely rejects {0} entry" -f $slipCase.Name) $slipThrew $true
+        Check ("Expand-ZipArchiveSafely blocks {0} write" -f $slipCase.Name) (Test-Path -LiteralPath $slipCase.Escaped) $false
+    }
 
     # ---- built-in trust anchors & mocked Get-NodeArchiveHash -----------
     Check 'FallbackNodeVersion x64 exists in KnownNodeArchiveHashes' ($KnownNodeArchiveHashes.ContainsKey("node-$FallbackNodeVersion-win-x64.zip")) $true
@@ -726,6 +787,11 @@ try {
             Check 'Invoke-DshRebuild omits --registry when empty' $hasRegArg $false
         }
 
+        # ---- Test-NpmAllowListBlocked direct checks --------------------
+        Check 'Test-NpmAllowListBlocked matches npm ERR! STRICTALLOWSCRIPTS' (Test-NpmAllowListBlocked 'npm ERR! code STRICTALLOWSCRIPTS') $true
+        Check 'Test-NpmAllowListBlocked matches npm error STRICTALLOWSCRIPTS' (Test-NpmAllowListBlocked 'npm error code STRICTALLOWSCRIPTS') $true
+        Check 'Test-NpmAllowListBlocked ignores npm warn allow-scripts' (Test-NpmAllowListBlocked 'npm warn allow-scripts deprecated notice') $false
+
         # ---- mocked Ensure-LatestDsh fallback & allowlist --------------
         $fakeRuntime = Join-Path $temp 'fake-runtime'
         $RuntimeRoot = $fakeRuntime
@@ -807,6 +873,38 @@ try {
             $msg = Get-ThrownMessage { Ensure-LatestDsh }
             Check 'Ensure-LatestDsh skips retry on allowlist block' $script:MockState.InstallCalls.Count 1
             Check 'Ensure-LatestDsh names blocked package' ($msg -match 'evil-pkg@1\.0\.0') $true
+        }
+
+        # Case B2: npm ERR! formatting (legacy npm) must also skip retry and name package
+        $script:MockState = @{ InstallCalls = @() }
+        Invoke-WithMocks @{
+            'Get-InstalledDshVersion' = {
+                [CmdletBinding()]
+                param([switch]$Quiet)
+                return $null
+            }
+            'Get-LatestDshRelease' = {
+                [CmdletBinding()]
+                param([string]$InstalledVersion)
+                return [pscustomobject]@{
+                    Latest = '0.4.0'
+                    Registry = 'https://registry.npmmirror.com'
+                    Source = 'npm Mirror (CN)'
+                    FallbackRegistry = 'https://registry.npmjs.org'
+                    Skipped = $false
+                }
+            }
+            'Invoke-DshInstall' = {
+                [CmdletBinding()]
+                param([string]$Version, [string]$Registry)
+                $script:MockState.InstallCalls += $Registry
+                $Global:LastNpmOutput = "npm ERR! code STRICTALLOWSCRIPTS`nnpm ERR! evil-pkg@1.0.0 (postinstall)"
+                return 1
+            }
+        } {
+            $msg = Get-ThrownMessage { Ensure-LatestDsh }
+            Check 'Ensure-LatestDsh skips retry on npm ERR! allowlist block' $script:MockState.InstallCalls.Count 1
+            Check 'Ensure-LatestDsh extracts package from npm ERR! output' ($msg -match 'evil-pkg@1\.0\.0') $true
         }
 
         # Case C: benign warning mentioning allow-scripts must NOT suppress fallback
@@ -933,7 +1031,13 @@ try {
     Check 'Mutex name is stable across calls' $mutexName (Get-SetupMutexName)
     Check 'Mutex name is Local scoped and hashed' ($mutexName -match '^Local\\DeepSeekHarnessSetup-[0-9A-F]{16}$') $true
 
-    # ---- LAN detection (live + mocked VPN/metric/fake-ip) --------------
+    # ---- LAN detection (validation + live + mocked VPN/metric/fake-ip) -
+    Check 'Test-ValidLanIPv4 rejects 0.0.0.0' (Test-ValidLanIPv4 '0.0.0.0') $false
+    Check 'Test-ValidLanIPv4 rejects multicast 224.0.0.1' (Test-ValidLanIPv4 '224.0.0.1') $false
+    Check 'Test-ValidLanIPv4 rejects broadcast 255.255.255.255' (Test-ValidLanIPv4 '255.255.255.255') $false
+    Check 'Test-ValidLanIPv4 rejects non-IP string' (Test-ValidLanIPv4 'not-an-ip') $false
+    Check 'Test-ValidLanIPv4 accepts private IPv4' (Test-ValidLanIPv4 '192.168.50.10') $true
+
     $lan = Get-LocalLanIp
     if ([string]::IsNullOrWhiteSpace($lan)) {
         Skip 'Get-LocalLanIp returns a private IPv4' 'no LAN interface on this host'
@@ -1042,6 +1146,45 @@ try {
         Check 'Get-LocalLanIp excludes 198.18.0.0/15 fake-ip' (Get-LocalLanIp) '192.168.1.30'
     }
 
+    Invoke-WithMocks @{
+        'Get-NetAdapter' = {
+            [CmdletBinding()]
+            param()
+            return @(
+                [pscustomobject]@{ Name = 'Ethernet 6'; InterfaceDescription = 'IPv6 Only Adapter'; ifIndex = 41 },
+                [pscustomobject]@{ Name = 'Ethernet';   InterfaceDescription = 'Intel Ethernet';    ifIndex = 42 },
+                [pscustomobject]@{ Name = 'Ethernet 7'; InterfaceDescription = 'Secondary Adapter'; ifIndex = 43 }
+            )
+        }
+        'Get-NetRoute' = {
+            [CmdletBinding()]
+            param([string]$DestinationPrefix)
+            return @(
+                [pscustomobject]@{ DestinationPrefix = '0.0.0.0/0'; RouteMetric = 0; InterfaceMetric = 5;  InterfaceIndex = 41 },
+                [pscustomobject]@{ DestinationPrefix = '0.0.0.0/0'; RouteMetric = 0; InterfaceMetric = 20; InterfaceIndex = 42 }
+            )
+        }
+        'Get-NetIPAddress' = {
+            [CmdletBinding()]
+            param([string]$AddressFamily, [int]$InterfaceIndex)
+            if ($PSBoundParameters.ContainsKey('InterfaceIndex')) {
+                if ($InterfaceIndex -eq 41) {
+                    throw 'No MSFT_NetIPAddress objects found'
+                }
+                if ($InterfaceIndex -eq 42) {
+                    return @([pscustomobject]@{ IPAddress = '192.168.50.10'; PrefixOrigin = 'Dhcp'; AddressState = 'Preferred'; InterfaceIndex = 42; InterfaceAlias = 'Ethernet' })
+                }
+                return @()
+            }
+            return @(
+                [pscustomobject]@{ IPAddress = '10.0.0.2';      PrefixOrigin = 'Dhcp'; AddressState = 'Preferred'; InterfaceIndex = 43; InterfaceAlias = 'Ethernet 7' },
+                [pscustomobject]@{ IPAddress = '192.168.50.10'; PrefixOrigin = 'Dhcp'; AddressState = 'Preferred'; InterfaceIndex = 42; InterfaceAlias = 'Ethernet' }
+            )
+        }
+    } {
+        Check 'Get-LocalLanIp continues past throwing route to next route' (Get-LocalLanIp) '192.168.50.10'
+    }
+
     # ---- port selection ------------------------------------------------
     $listener = $null
     try {
@@ -1079,7 +1222,195 @@ try {
         Set-EnvOrClear 'DSH_SETUP_PORT' $savedEnv['DSH_SETUP_PORT']
     }
 
+    # ---- loopback checks (parallel registry race & proxy 407 auth) -----
+    try {
+        Reset-ProxyEnvironment
+
+        # Fast 200 on mirror vs slow 2.5s on official must not burn an extra 5s sequential retry.
+        $portProbe1 = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Parse('127.0.0.1'), 0)
+        $portProbe2 = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Parse('127.0.0.1'), 0)
+        $portProbe1.Start(); $mirPort = ([Net.IPEndPoint]$portProbe1.LocalEndpoint).Port; $portProbe1.Stop()
+        $portProbe2.Start(); $offPort = ([Net.IPEndPoint]$portProbe2.LocalEndpoint).Port; $portProbe2.Stop()
+
+        $mirListener = New-Object System.Net.HttpListener
+        $offListener = New-Object System.Net.HttpListener
+        $stopEvent = New-Object System.Threading.ManualResetEvent($false)
+        $offState = [hashtable]::Synchronized(@{ Hits = 0 })
+        $mirPs = $null
+        $offPs = $null
+        $mirAsync = $null
+        $offAsync = $null
+        try {
+            $mirListener.Prefixes.Add("http://127.0.0.1:$mirPort/")
+            $offListener.Prefixes.Add("http://127.0.0.1:$offPort/")
+            $mirListener.Start()
+            $offListener.Start()
+
+            $mirPs = [PowerShell]::Create()
+            [void]$mirPs.AddScript({
+                param($Listener, $StopEvent)
+                $body = [Text.Encoding]::UTF8.GetBytes('{"dist-tags":{"latest":"0.4.1"}}')
+                while (-not $StopEvent.WaitOne(0)) {
+                    try {
+                        $ctx = $Listener.GetContext()
+                    } catch {
+                        break
+                    }
+                    try {
+                        $ctx.Response.StatusCode = 200
+                        $ctx.Response.ContentType = 'application/json'
+                        $ctx.Response.ContentLength64 = $body.Length
+                        $ctx.Response.OutputStream.Write($body, 0, $body.Length)
+                        $ctx.Response.Close()
+                    } catch {}
+                }
+            }).AddArgument($mirListener).AddArgument($stopEvent)
+            $mirAsync = $mirPs.BeginInvoke()
+
+            $offPs = [PowerShell]::Create()
+            [void]$offPs.AddScript({
+                param($Listener, $StopEvent, $State)
+                $body = [Text.Encoding]::UTF8.GetBytes('{"dist-tags":{"latest":"0.4.2"}}')
+                while (-not $StopEvent.WaitOne(0)) {
+                    try {
+                        $ctx = $Listener.GetContext()
+                    } catch {
+                        break
+                    }
+                    $State.Hits++
+                    if ($StopEvent.WaitOne(2500)) {
+                        try { $ctx.Response.Abort() } catch {}
+                        break
+                    }
+                    try {
+                        $ctx.Response.StatusCode = 200
+                        $ctx.Response.ContentType = 'application/json'
+                        $ctx.Response.ContentLength64 = $body.Length
+                        $ctx.Response.OutputStream.Write($body, 0, $body.Length)
+                        $ctx.Response.Close()
+                    } catch {}
+                }
+            }).AddArgument($offListener).AddArgument($stopEvent).AddArgument($offState)
+            $offAsync = $offPs.BeginInvoke()
+
+            $parSw = [Diagnostics.Stopwatch]::StartNew()
+            $parRes = Invoke-ParallelRegistryQuery -OfficialRegistry "http://127.0.0.1:$offPort" -MirrorRegistry "http://127.0.0.1:$mirPort" -TimeoutSec 8
+            $parSw.Stop()
+            Check 'Invoke-ParallelRegistryQuery returns mirror result on slow official' ($null -ne $parRes.Mirror -and $parRes.Mirror.Latest -ceq '0.4.1') $true
+            Check 'Invoke-ParallelRegistryQuery skips sequential retry after mirror wins' ($parSw.ElapsedMilliseconds -lt 3500 -and $offState.Hits -le 1) $true
+        } finally {
+            try { [void]$stopEvent.Set() } catch {}
+            try { $mirListener.Stop() } catch {}
+            try { $offListener.Stop() } catch {}
+            if ($null -ne $mirPs -and $null -ne $mirAsync) {
+                try { [void]$mirPs.EndInvoke($mirAsync) } catch {}
+            }
+            if ($null -ne $offPs -and $null -ne $offAsync) {
+                try { [void]$offPs.EndInvoke($offAsync) } catch {}
+            }
+            if ($null -ne $mirPs) { try { $mirPs.Dispose() } catch {} }
+            if ($null -ne $offPs) { try { $offPs.Dispose() } catch {} }
+            try { $mirListener.Close() } catch {}
+            try { $offListener.Close() } catch {}
+            try { $stopEvent.Dispose() } catch {}
+        }
+
+        # Loopback HTTP 407 proxy check: Invoke-EnvHttpGet must preserve user%40ex:p%40ss:1.
+        $proxyProbe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Parse('127.0.0.1'), 0)
+        $proxyProbe.Start(); $proxyPort = ([Net.IPEndPoint]$proxyProbe.LocalEndpoint).Port; $proxyProbe.Stop()
+
+        $proxyListener = New-Object System.Net.HttpListener
+        $proxyState = [hashtable]::Synchronized(@{ Requests = 0; DecodedAuth = '' })
+        $proxyPs = $null
+        $proxyAsync = $null
+        $proxyOutFile = Join-Path $temp 'proxy-407-out.json'
+        try {
+            $proxyListener.Prefixes.Add("http://127.0.0.1:$proxyPort/")
+            $proxyListener.Start()
+
+            $proxyPs = [PowerShell]::Create()
+            [void]$proxyPs.AddScript({
+                param($Listener, $State)
+                $okBody = [Text.Encoding]::UTF8.GetBytes('{"ok":true}')
+                for ($i = 0; $i -lt 8; $i++) {
+                    try {
+                        $ctx = $Listener.GetContext()
+                    } catch {
+                        break
+                    }
+                    $State.Requests++
+                    $authHeader = $ctx.Request.Headers['Proxy-Authorization']
+                    if ([string]::IsNullOrWhiteSpace($authHeader)) {
+                        try {
+                            $ctx.Response.StatusCode = 407
+                            $ctx.Response.AddHeader('Proxy-Authenticate', 'Basic realm="test"')
+                            $ctx.Response.ContentLength64 = 0
+                            $ctx.Response.Close()
+                        } catch {}
+                        continue
+                    }
+                    if ($authHeader -match '^Basic\s+(.+)$') {
+                        try {
+                            $State.DecodedAuth = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1]))
+                        } catch {}
+                    }
+                    try {
+                        $ctx.Response.StatusCode = 200
+                        $ctx.Response.ContentType = 'application/json'
+                        $ctx.Response.ContentLength64 = $okBody.Length
+                        $ctx.Response.OutputStream.Write($okBody, 0, $okBody.Length)
+                        $ctx.Response.Close()
+                    } catch {}
+                }
+            }).AddArgument($proxyListener).AddArgument($proxyState)
+            $proxyAsync = $proxyPs.BeginInvoke()
+
+            $env:HTTP_PROXY = "http://user%40ex:p%40ss:1@127.0.0.1:$proxyPort"
+            $proxyReqError = $null
+            $proxyJson = $null
+            try {
+                $proxyJson = Invoke-EnvHttpGet -Uri 'http://target.invalid/test' -TimeoutSec 5 -AsJson
+            } catch {
+                $proxyReqError = $_.Exception.Message
+            }
+            Check 'Loopback 407 proxy auth succeeds for user@ex (JSON)' ($null -eq $proxyReqError -and $null -ne $proxyJson -and $proxyJson.ok -eq $true) $true
+            Check 'Loopback 407 proxy auth preserves user@ex:p@ss:1 (JSON)' $proxyState.DecodedAuth 'user@ex:p@ss:1'
+
+            $proxyState.DecodedAuth = ''
+            $proxyFileError = $null
+            try {
+                $null = Invoke-EnvHttpGet -Uri 'http://target.invalid/file' -TimeoutSec 5 -OutFile $proxyOutFile
+            } catch {
+                $proxyFileError = $_.Exception.Message
+            }
+            $proxyFileText = if (Test-Path -LiteralPath $proxyOutFile -PathType Leaf) { [IO.File]::ReadAllText($proxyOutFile, [Text.Encoding]::UTF8) } else { '' }
+            Check 'Loopback 407 proxy auth succeeds for user@ex (OutFile)' ($null -eq $proxyFileError -and $proxyFileText -ceq '{"ok":true}') $true
+            Check 'Loopback 407 proxy auth preserves user@ex:p@ss:1 (OutFile)' $proxyState.DecodedAuth 'user@ex:p@ss:1'
+        } finally {
+            try { $proxyListener.Stop() } catch {}
+            if ($null -ne $proxyPs -and $null -ne $proxyAsync) {
+                try { [void]$proxyPs.EndInvoke($proxyAsync) } catch {}
+            }
+            if ($null -ne $proxyPs) { try { $proxyPs.Dispose() } catch {} }
+            try { $proxyListener.Close() } catch {}
+        }
+    } finally {
+        Restore-ProxyEnvironment $savedProxy
+    }
+
     # ---- cmd.exe CLI smoke tests ---------------------------------------
+    $bangDir = Join-Path $temp 'a!b'
+    New-Item -ItemType Directory -Path $bangDir -Force | Out-Null
+    $bangInstaller = Join-Path $bangDir 'dsh-setup.bat'
+    Copy-Item -LiteralPath $InstallerPath -Destination $bangInstaller -Force
+    $rBangHelp = Invoke-BatchCli -BatchPath $bangInstaller -RawArguments '--help --no-pause --lang en' -EnableDelayedExpansion
+    Check 'CLI /V:ON with ! in folder path exits 0' $rBangHelp.ExitCode 0
+
+    $rPortHelp = Invoke-BatchCli -BatchPath $InstallerPath -RawArguments '--port --help --no-pause --lang en'
+    Check 'CLI --port --help exits 1 instead of showing help' $rPortHelp.ExitCode 1
+
+    $rBogusHelp = Invoke-BatchCli -BatchPath $InstallerPath -RawArguments '--bogus --help --no-pause --lang en'
+    Check 'CLI --bogus --help exits 1 instead of showing help' $rBogusHelp.ExitCode 1
     $rHelp = Invoke-BatchCli -BatchPath $InstallerPath -RawArguments '--help --no-pause' -EnvOverrides @{ DSH_SETUP_LANG = 'en' }
     Check 'CLI --help --no-pause exits 0' $rHelp.ExitCode 0
 
@@ -1106,8 +1437,13 @@ try {
     Check 'CLI --port -1 --no-pause exits 1' $rNegPort.ExitCode 1
     Check 'CLI --port -1 reports invalid port range' ($rNegPort.Output -match '1-65535') $true
 
-    $rBadLang = Invoke-BatchCli -BatchPath $InstallerPath -RawArguments '--lang fr --no-pause' -EnvOverrides @{ DSH_SETUP_LANG = 'en' }
+    $rBadLang = Invoke-BatchCli -BatchPath $InstallerPath -RawArguments '--lang fr --no-pause' -ClearEnv @('DSH_SETUP_LANG')
     Check 'CLI invalid --lang exits 1' $rBadLang.ExitCode 1
+    if (-not [Globalization.CultureInfo]::CurrentUICulture.Name.StartsWith('zh', [StringComparison]::OrdinalIgnoreCase)) {
+        Check 'CLI invalid --lang uses English on non-Chinese UI culture' ($rBadLang.Output -notmatch '[\u4E00-\u9FFF]' -and $rBadLang.Output -match 'zh or en') $true
+    } else {
+        Skip 'CLI invalid --lang uses English on non-Chinese UI culture' 'host UI culture is Chinese'
+    }
 
     $rBadVer = Invoke-BatchCli -BatchPath $InstallerPath -RawArguments '--version bad --no-pause' -EnvOverrides @{ DSH_SETUP_LANG = 'en' }
     Check 'CLI invalid --version exits 1' $rBadVer.ExitCode 1

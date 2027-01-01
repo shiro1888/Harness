@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions DisableDelayedExpansion
 title DeepSeek Harness
 set "DSH_SETUP_FILE=%~f0"
 set "DSH_SETUP_INSTALL_ONLY="
@@ -75,7 +75,7 @@ goto parse_arguments
 set "_val="
 set "_opt_var="
 set "_opt_code="
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "$raw=[IO.File]::ReadAllText($env:DSH_SETUP_FILE,[Text.Encoding]::UTF8);$marker='# POWERSHELL_START';$offset=$raw.LastIndexOf($marker,[StringComparison]::Ordinal);if($offset -lt 0){throw 'PowerShell payload is missing.'};&([ScriptBlock]::Create($raw.Substring($offset)))"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "$raw=[IO.File]::ReadAllText($env:DSH_SETUP_FILE,[Text.Encoding]::UTF8);$marker='# POWERSHELL_START';$offset=$raw.LastIndexOf($marker,[StringComparison]::Ordinal);if($offset -lt 0){throw 'PowerShell payload is missing.'};&([ScriptBlock]::Create($raw.Substring($offset)))"
 exit /b %ERRORLEVEL%
 
 # POWERSHELL_START
@@ -136,7 +136,7 @@ if ($consoleCodePage -eq 65001) {
 # 国际化语言自适应与文本辅助
 # ============================
 $Global:IsEnglish = ($env:DSH_SETUP_LANG -eq 'en')
-if (-not $Global:IsEnglish -and [string]::IsNullOrWhiteSpace($env:DSH_SETUP_LANG)) {
+if (-not $Global:IsEnglish -and $env:DSH_SETUP_LANG -ne 'zh') {
     try {
         $sysLang = [System.Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName
         if ($sysLang -ne 'zh') {
@@ -543,7 +543,7 @@ function Start-WebHeartbeatPing {
     $rs = $null
     $ps = $null
     try {
-        $state = [hashtable]::Synchronized(@{ Stop = $false })
+        $state = [hashtable]::Synchronized(@{ Stop = $false; ActiveRequest = $null })
         $rs = [RunspaceFactory]::CreateRunspace()
         $rs.Open()
         $ps = [PowerShell]::Create()
@@ -551,22 +551,28 @@ function Start-WebHeartbeatPing {
         $null = $ps.AddScript({
             param($p, $h, $isEn, $sharedState)
             $sw = [Diagnostics.Stopwatch]::StartNew()
+            $uriHost = if ($h.Contains(':') -and -not ($h.StartsWith('[') -and $h.EndsWith(']'))) { "[$h]" } else { $h }
             while ($sw.Elapsed.TotalSeconds -lt 15 -and -not $sharedState.Stop) {
                 Start-Sleep -Milliseconds 600
                 if ($sharedState.Stop) { break }
                 try {
-                    $req = [System.Net.HttpWebRequest]::Create(("http://{0}:{1}/" -f $h, $p))
+                    $req = [System.Net.HttpWebRequest]::Create(("http://{0}:{1}/" -f $uriHost, $p))
                     # 本机/局域网探活必须直连：机房常配系统代理，一旦代理把
                     # 192.168.x.x 也接管，心跳会一直超时、误报服务未就绪。
                     $req.Proxy = $null
+                    $req.KeepAlive = $false
                     $req.AllowAutoRedirect = $false
                     $req.Timeout = 1000
+                    $sharedState.ActiveRequest = $req
+                    if ($sharedState.Stop) { break }
                     $resp = $null
                     try {
                         $resp = $req.GetResponse()
                     } catch [System.Net.WebException] {
                         # dsh web 未登录访问会返回 401；有 HTTP 响应就说明服务已就绪。
                         $resp = $_.Exception.Response
+                    } finally {
+                        $sharedState.ActiveRequest = $null
                     }
                     if ($null -ne $resp) {
                         try { $resp.Close() } catch {}
@@ -579,13 +585,17 @@ function Start-WebHeartbeatPing {
                         # 这段脚本跑在没有宿主的 runspace 里，Write-Host 的输出会被丢弃，
                         # 只能直接写 Console.Out 才能在 dsh 自己的启动日志之间留下探活结果。
                         try {
-                            [Console]::Out.WriteLine('')
-                            [Console]::Out.WriteLine(('  ● ' + $msg))
-                            [Console]::Out.Flush()
+                            if (-not $sharedState.Stop) {
+                                [Console]::Out.WriteLine('')
+                                [Console]::Out.WriteLine(('  ● ' + $msg))
+                                [Console]::Out.Flush()
+                            }
                         } catch {}
                         break
                     }
-                } catch {}
+                } catch {
+                    $sharedState.ActiveRequest = $null
+                }
             }
         }).AddArgument($Port).AddArgument($HostAddress).AddArgument($Global:IsEnglish).AddArgument($state)
         $handle = $ps.BeginInvoke()
@@ -605,7 +615,13 @@ function Start-WebHeartbeatPing {
 function Stop-WebHeartbeatPing {
     param($Heartbeat)
     if ($null -eq $Heartbeat) { return }
-    try { $Heartbeat.State.Stop = $true } catch {}
+    try {
+        $Heartbeat.State.Stop = $true
+        $activeReq = $Heartbeat.State.ActiveRequest
+        if ($null -ne $activeReq) {
+            try { $activeReq.Abort() } catch {}
+        }
+    } catch {}
     if ($null -ne $Heartbeat.PowerShell) {
         try { $Heartbeat.PowerShell.Stop() } catch {}
         try { $Heartbeat.PowerShell.Dispose() } catch {}
@@ -628,8 +644,18 @@ function Test-VirtualNicName {
 function Test-ValidLanIPv4 {
     param([string]$Address)
     if ([string]::IsNullOrWhiteSpace($Address)) { return $false }
-    # 排除回环、APIPA 以及 Clash/TUN 等基准测试 fake-ip 网段 (198.18.0.0/15)。
-    return ($Address -notmatch '^(127\.|169\.254\.|198\.1[89]\.)')
+    if ($Address -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return $false }
+    $ip = $null
+    if (-not [System.Net.IPAddress]::TryParse($Address, [ref]$ip)) { return $false }
+    if ($ip.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return $false }
+    $bytes = $ip.GetAddressBytes()
+    # 排除 0.0.0.0、回环 (127/8)、APIPA (169.254/16)、Clash/TUN fake-ip (198.18/15)、
+    # 组播及保留地址段 (224.0.0.0/4+，含 255.255.255.255)。
+    if ($bytes[0] -eq 127 -or $bytes[0] -ge 224) { return $false }
+    if ($bytes[0] -eq 0 -and $bytes[1] -eq 0 -and $bytes[2] -eq 0 -and $bytes[3] -eq 0) { return $false }
+    if ($bytes[0] -eq 169 -and $bytes[1] -eq 254) { return $false }
+    if ($bytes[0] -eq 198 -and ($bytes[1] -eq 18 -or $bytes[1] -eq 19)) { return $false }
+    return $true
 }
 
 function Select-BestLanIPv4 {
@@ -676,11 +702,15 @@ function Get-LocalLanIp {
         $defaultRoutes = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop |
             Sort-Object @{ Expression = { [int]$_.RouteMetric + [int]$_.InterfaceMetric } })
         foreach ($route in $defaultRoutes) {
-            $routedCandidates = @(Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $route.InterfaceIndex -ErrorAction Stop |
-                Where-Object { Test-NetIPAddressCandidate -Entry $_ -VirtualIndexes $virtualIndexes } |
-                Select-Object -ExpandProperty IPAddress)
-            $bestRouted = Select-BestLanIPv4 -Candidates $routedCandidates
-            if ($bestRouted) { return $bestRouted }
+            try {
+                $routedCandidates = @(Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $route.InterfaceIndex -ErrorAction Stop |
+                    Where-Object { Test-NetIPAddressCandidate -Entry $_ -VirtualIndexes $virtualIndexes } |
+                    Select-Object -ExpandProperty IPAddress)
+                $bestRouted = Select-BestLanIPv4 -Candidates $routedCandidates
+                if ($bestRouted) { return $bestRouted }
+            } catch {
+                continue
+            }
         }
     } catch {}
 
@@ -697,16 +727,20 @@ function Get-LocalLanIp {
     try {
         $nicCandidates = @()
         foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
-            if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
-            if ($nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback -or
-                $nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Tunnel) { continue }
-            if (Test-VirtualNicName ('{0} {1}' -f $nic.Name, $nic.Description)) { continue }
+            try {
+                if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+                if ($nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback -or
+                    $nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Tunnel) { continue }
+                if (Test-VirtualNicName ('{0} {1}' -f $nic.Name, $nic.Description)) { continue }
 
-            foreach ($address in $nic.GetIPProperties().UnicastAddresses) {
-                if ($address.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and
-                    (Test-ValidLanIPv4 $address.Address.IPAddressToString)) {
-                    $nicCandidates += $address.Address.IPAddressToString
+                foreach ($address in $nic.GetIPProperties().UnicastAddresses) {
+                    if ($address.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and
+                        (Test-ValidLanIPv4 $address.Address.IPAddressToString)) {
+                        $nicCandidates += $address.Address.IPAddressToString
+                    }
                 }
+            } catch {
+                continue
             }
         }
         $bestNic = Select-BestLanIPv4 -Candidates $nicCandidates
@@ -1016,6 +1050,57 @@ function ConvertFrom-ProxyUri {
     return [pscustomobject]@{ Uri = $builder.Uri; User = $user; Password = $pass; HasAuth = $true }
 }
 
+function Add-NoProxyBypassRules {
+    param([System.Net.WebProxy]$Proxy)
+    $noProxyRaw = [Environment]::GetEnvironmentVariable('NO_PROXY')
+    if ([string]::IsNullOrWhiteSpace($noProxyRaw)) { return }
+    $bypassList = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($rawEntry in ($noProxyRaw -split ',')) {
+        $entry = $rawEntry.Trim()
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        if ($entry -eq '*') {
+            $bypassList.Clear()
+            $bypassList.Add('.*')
+            break
+        }
+        if ($entry -ieq 'localhost') { $Proxy.BypassProxyOnLocal = $true }
+        $schemePattern = 'https?'
+        $portPattern = '(?::\d+)?'
+        $hostPart = $entry
+        $explicitPort = ''
+        if ($hostPart -match '^\[([^\]]+)\](?::(\d+))?$') {
+            $hostPart = '[' + $Matches[1] + ']'
+            $explicitPort = $Matches[2]
+        } elseif ($hostPart.Contains(':') -and ($hostPart.IndexOf(':') -ne $hostPart.LastIndexOf(':'))) {
+            $hostPart = "[$hostPart]"
+        } elseif ($hostPart -match '^([^:]+):(\d+)$') {
+            $hostPart = $Matches[1]
+            $explicitPort = $Matches[2]
+        }
+        if ($explicitPort) {
+            if ($explicitPort -eq '443') {
+                $schemePattern = 'https'
+                $portPattern = '(?::443)?'
+            } elseif ($explicitPort -eq '80') {
+                $schemePattern = 'http'
+                $portPattern = '(?::80)?'
+            } else {
+                $portPattern = ':' + $explicitPort
+            }
+        }
+        $isSuffix = $false
+        if ($hostPart.StartsWith('*.')) { $hostPart = $hostPart.Substring(2); $isSuffix = $true }
+        elseif ($hostPart.StartsWith('.')) { $hostPart = $hostPart.Substring(1); $isSuffix = $true }
+        if ([string]::IsNullOrWhiteSpace($hostPart)) { continue }
+        $escaped = [regex]::Escape($hostPart)
+        $prefix = if ($isSuffix -or (-not $hostPart.StartsWith('[') -and $hostPart -match '[a-zA-Z]')) { '(?:[^/:]+\.)?' } else { '' }
+        $bypassList.Add("(?i)^${schemePattern}://$prefix$escaped$portPattern(?:/|$)")
+    }
+    if ($bypassList.Count -gt 0) {
+        $Proxy.BypassList = $bypassList.ToArray()
+    }
+}
+
 function New-EnvWebProxy {
     param([Uri]$ProxyUri)
     $parsed = ConvertFrom-ProxyUri -ProxyUri $ProxyUri
@@ -1023,6 +1108,7 @@ function New-EnvWebProxy {
     if ($parsed.HasAuth) {
         $proxy.Credentials = New-Object System.Net.NetworkCredential($parsed.User, $parsed.Password)
     }
+    Add-NoProxyBypassRules -Proxy $proxy
     return $proxy
 }
 
@@ -1038,6 +1124,101 @@ function Get-WebProxyParameters {
         $params.ProxyCredential = New-Object System.Management.Automation.PSCredential($parsed.User, $secPass)
     }
     return $params
+}
+
+function Invoke-EnvHttpGet {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [int]$TimeoutSec = 15,
+        [hashtable]$Headers = @{},
+        [string]$OutFile = '',
+        [switch]$AsJson
+    )
+    $proxyArgument = Get-EnvProxyArgument
+    if (-not $proxyArgument.ContainsKey('Proxy')) {
+        if (-not [string]::IsNullOrWhiteSpace($OutFile)) {
+            if ($Headers.Count -gt 0) {
+                Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSec -Headers $Headers
+            } else {
+                Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSec
+            }
+            return $null
+        }
+        return (Invoke-RestMethod -Uri $Uri -TimeoutSec $TimeoutSec -Headers $Headers)
+    }
+
+    # 有代理时优先走 HttpClient + New-EnvWebProxy：PSCredential.GetNetworkCredential()
+    # 会把 user@domain 拆成 domain\user，导致 Basic 407 认证失败；同时可复用 NO_PROXY
+    # 绕过规则。仅在 System.Net.Http 初始化不可用时回退到 cmdlet。
+    $client = $null
+    $handler = $null
+    $request = $null
+    $response = $null
+    $initSucceeded = $false
+    try {
+        Add-Type -AssemblyName System.Net.Http -ErrorAction Stop
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.AutomaticDecompression = ([System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate)
+        $handler.Proxy = New-EnvWebProxy -ProxyUri $proxyArgument.Proxy
+        $handler.UseProxy = $true
+        $client = New-Object System.Net.Http.HttpClient($handler)
+        $handler = $null
+        $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+        $request = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $Uri)
+        foreach ($key in $Headers.Keys) {
+            [void]$request.Headers.TryAddWithoutValidation([string]$key, [string]$Headers[$key])
+        }
+        $initSucceeded = $true
+    } catch {
+        if ($null -ne $request) { try { $request.Dispose() } catch {} }
+        if ($null -ne $client) { try { $client.Dispose() } catch {} }
+        if ($null -ne $handler) { try { $handler.Dispose() } catch {} }
+    }
+
+    if (-not $initSucceeded) {
+        $proxyParams = Get-WebProxyParameters
+        if (-not [string]::IsNullOrWhiteSpace($OutFile)) {
+            if ($Headers.Count -gt 0) {
+                Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSec -Headers $Headers @proxyParams
+            } else {
+                Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSec @proxyParams
+            }
+            return $null
+        }
+        return (Invoke-RestMethod -Uri $Uri -TimeoutSec $TimeoutSec -Headers $Headers @proxyParams)
+    }
+
+    try {
+        $completion = if (-not [string]::IsNullOrWhiteSpace($OutFile)) {
+            [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead
+        } else {
+            [System.Net.Http.HttpCompletionOption]::ResponseContentRead
+        }
+        $response = $client.SendAsync($request, $completion).GetAwaiter().GetResult()
+        [void]$response.EnsureSuccessStatusCode()
+        if (-not [string]::IsNullOrWhiteSpace($OutFile)) {
+            $respStream = $null
+            $fileStream = $null
+            try {
+                $respStream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                $fileStream = [IO.File]::Create($OutFile)
+                $respStream.CopyTo($fileStream)
+            } finally {
+                if ($null -ne $fileStream) { try { $fileStream.Dispose() } catch {} }
+                if ($null -ne $respStream) { try { $respStream.Dispose() } catch {} }
+            }
+            return $null
+        }
+        $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        if ($AsJson) {
+            return ($body | ConvertFrom-Json)
+        }
+        return $body
+    } finally {
+        if ($null -ne $response) { try { $response.Dispose() } catch {} }
+        if ($null -ne $request) { try { $request.Dispose() } catch {} }
+        if ($null -ne $client) { try { $client.Dispose() } catch {} }
+    }
 }
 
 function ConvertTo-RegistryRelease {
@@ -1067,6 +1248,11 @@ function Invoke-ParallelRegistryQuery {
     $mirrorRes = $null
     $client = $null
     $handler = $null
+    $httpClientFailed = $false
+    $taskOff = $null
+    $taskMir = $null
+    $officialTimedOut = $false
+    $mirrorTimedOut = $false
     $headers = @{
         'User-Agent' = 'deepseek-harness-windows-installer'
         'Accept'     = 'application/vnd.npm.install-v1+json'
@@ -1075,7 +1261,7 @@ function Invoke-ParallelRegistryQuery {
     try {
         Add-Type -AssemblyName System.Net.Http -ErrorAction Stop
         $handler = New-Object System.Net.Http.HttpClientHandler
-        # 与 Invoke-RestMethod 回退、压缩包下载共用同一套代理解析：裸 host:port
+        # 与 Invoke-EnvHttpGet、压缩包下载共用同一套代理解析：裸 host:port
         # 补成 http://，socks5 等 WebProxy 不支持的协议直接跳过；UserInfo 凭据
         # 显式转换为 NetworkCredential 以支持需认证的企业代理。
         $proxyArgument = Get-EnvProxyArgument
@@ -1091,8 +1277,6 @@ function Invoke-ParallelRegistryQuery {
         $client.DefaultRequestHeaders.Add('User-Agent', $headers['User-Agent'])
         $client.DefaultRequestHeaders.Add('Accept', $headers['Accept'])
 
-        $taskOff = $null
-        $taskMir = $null
         try { $taskOff = $client.GetStringAsync("$OfficialRegistry/@deepseek-ai%2Fdsh") } catch {}
         try { $taskMir = $client.GetStringAsync("$MirrorRegistry/@deepseek-ai%2Fdsh") } catch {}
 
@@ -1121,15 +1305,20 @@ function Invoke-ParallelRegistryQuery {
             try {
                 $officialRes = ConvertTo-RegistryRelease -Meta ($taskOff.Result | ConvertFrom-Json) -Name 'npm 官方仓库' -Registry $OfficialRegistry
             } catch {}
+        } elseif ($null -ne $taskOff -and -not $taskOff.IsCompleted) {
+            $officialTimedOut = $true
         }
 
         if ($null -ne $taskMir -and $taskMir.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
             try {
                 $mirrorRes = ConvertTo-RegistryRelease -Meta ($taskMir.Result | ConvertFrom-Json) -Name '国内 npm 镜像' -Registry $MirrorRegistry
             } catch {}
+        } elseif ($null -ne $taskMir -and -not $taskMir.IsCompleted) {
+            $mirrorTimedOut = $true
         }
     } catch {
         # HttpClient 路径整体不可用；交给下面统一回退。
+        $httpClientFailed = $true
     } finally {
         if ($null -ne $client) {
             try { $client.Dispose() } catch {}
@@ -1139,16 +1328,17 @@ function Invoke-ParallelRegistryQuery {
         }
     }
 
-    # 回退处理 HttpClient 不可用、任务未完成/超时或瞬时失败的场景；
-    # 只补查未拿到结果的源，避免成功路径白等超时。
+    # 回退处理 HttpClient 不可用、双源均未成功或瞬时失败的场景；
+    # 若另一源已成功而本源仅在竞速宽限期后仍未完成，则跳过冗余的 5 秒串行重试。
+    $skipOfficialFallback = (-not $httpClientFailed -and $null -ne $mirrorRes -and $officialTimedOut)
+    $skipMirrorFallback = (-not $httpClientFailed -and $null -ne $officialRes -and $mirrorTimedOut)
     if ($null -eq $officialRes -or $null -eq $mirrorRes) {
-        $proxyParams = Get-WebProxyParameters
         $targets = @()
-        if ($null -eq $officialRes) { $targets += , @($OfficialRegistry, 'npm 官方仓库') }
-        if ($null -eq $mirrorRes) { $targets += , @($MirrorRegistry, '国内 npm 镜像') }
+        if ($null -eq $officialRes -and -not $skipOfficialFallback) { $targets += , @($OfficialRegistry, 'npm 官方仓库') }
+        if ($null -eq $mirrorRes -and -not $skipMirrorFallback) { $targets += , @($MirrorRegistry, '国内 npm 镜像') }
         foreach ($target in $targets) {
             try {
-                $meta = Invoke-RestMethod -Uri "$($target[0])/@deepseek-ai%2Fdsh" -TimeoutSec 5 -Headers $headers @proxyParams
+                $meta = Invoke-EnvHttpGet -Uri "$($target[0])/@deepseek-ai%2Fdsh" -TimeoutSec 5 -Headers $headers -AsJson
                 $obj = ConvertTo-RegistryRelease -Meta $meta -Name $target[1] -Registry $target[0]
                 if ($null -ne $obj) {
                     if ($target[0] -eq $OfficialRegistry) { $officialRes = $obj } else { $mirrorRes = $obj }
@@ -1191,12 +1381,11 @@ function Resolve-DshVersionSource {
 
     foreach ($source in $sources) {
         try {
-            $proxyParams = Get-WebProxyParameters
             $headers = @{
                 'User-Agent' = 'deepseek-harness-windows-installer'
                 'Accept'     = 'application/vnd.npm.install-v1+json'
             }
-            $meta = Invoke-RestMethod -Uri ("{0}/@deepseek-ai%2Fdsh/{1}" -f $source.Registry, $Version) -TimeoutSec 8 -Headers $headers @proxyParams
+            $meta = Invoke-EnvHttpGet -Uri ("{0}/@deepseek-ai%2Fdsh/{1}" -f $source.Registry, $Version) -TimeoutSec 8 -Headers $headers -AsJson
             if ([string]$meta.version -eq $Version) {
                 return [pscustomobject]@{
                     Name = $source.Name
@@ -1345,8 +1534,7 @@ function Get-LatestNodeRelease {
 
     foreach ($source in $sources) {
         try {
-            $proxyParams = Get-WebProxyParameters
-            $releases = Invoke-RestMethod -Uri $source.Index -TimeoutSec 15 -Headers @{ 'User-Agent' = 'deepseek-harness-windows-installer' } @proxyParams
+            $releases = Invoke-EnvHttpGet -Uri $source.Index -TimeoutSec 15 -Headers @{ 'User-Agent' = 'deepseek-harness-windows-installer' } -AsJson
             $release = $null
             foreach ($candidate in $releases) {
                 if ($candidate.lts -and ($candidate.files -contains $requiredFile) -and (Test-SupportedNodeVersion ([string]$candidate.version))) {
@@ -1417,8 +1605,7 @@ function Get-NodeArchiveHash {
     $found = @()
     foreach ($source in $sources) {
         try {
-            $proxyParams = Get-WebProxyParameters
-            $text = [string](Invoke-RestMethod -Uri $source -TimeoutSec 15 -Headers @{ 'User-Agent' = 'deepseek-harness-windows-installer' } @proxyParams)
+            $text = [string](Invoke-EnvHttpGet -Uri $source -TimeoutSec 15 -Headers @{ 'User-Agent' = 'deepseek-harness-windows-installer' })
             $pattern = '^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($ArchiveName) + '\s*$'
             foreach ($line in ($text -split '\r?\n')) {
                 if ($line -match $pattern) {
@@ -1487,7 +1674,9 @@ function Invoke-SingleDownload {
 
     $curl = Get-CurlExecutable
     if ($null -ne $curl) {
-        $isInteractive = ($env:DSH_SETUP_NONINTERACTIVE -ne '1')
+        $isOutputRedirected = $false
+        try { $isOutputRedirected = [Console]::IsOutputRedirected } catch {}
+        $isInteractive = ($env:DSH_SETUP_NONINTERACTIVE -ne '1' -and -not $isOutputRedirected)
         # --speed-limit/--speed-time 用来给"连上了但几乎不动"的链路兜底：
         # 只设 --connect-timeout 的话，服务器接受连接后不再吐数据会永久挂住，
         # 机房里的半死网络很容易复现。低于 1 KB/s 持续 2 分钟才放弃，
@@ -1519,15 +1708,14 @@ function Invoke-SingleDownload {
         Write-Notice (T ("curl 下载失败（退出码 {0}），改用系统下载组件重试。" -f $curlExitCode) ("curl download failed (exit code {0}), retrying with system web client." -f $curlExitCode))
     }
 
-    $proxyParams = Get-WebProxyParameters
-    Invoke-WebRequest -Uri $Uri -OutFile $Destination -UseBasicParsing -TimeoutSec 120 @proxyParams
+    Invoke-EnvHttpGet -Uri $Uri -OutFile $Destination -TimeoutSec 120
 }
 
 function Test-ZipArchive {
     param([string]$Path)
 
     # 代理错误页、截断文件等也可能"存在且非空"。只校验 PK 魔数不够：被截断的
-    # zip 头部仍然以 PK\x03\x04 开头，却要到 Expand-Archive 阶段才失败，那时
+    # zip 头部仍然以 PK\x03\x04 开头，却要到解压阶段才失败，那时
     # 已经不会再尝试下一个下载源。因此同时要求尾部存在中央目录结束记录
     # (PK\x05\x06)，才能判定为完整可解压的压缩包。
     try {
@@ -1576,11 +1764,9 @@ function Test-ZipArchive {
 function Get-Sha256Hex {
     param([string]$Path)
 
-    # 不要用 Get-FileHash：从 PowerShell 7 的终端（Windows Terminal / VS Code）
-    # 启动本脚本时，继承下来的 PSModulePath 指向 7.x 的模块目录，Windows
-    # PowerShell 5.1 加载 Microsoft.PowerShell.Utility 会失败，Get-FileHash
-    # 变成未知命令。那会让"校验"这一步抛错，并被上层误判成"下载失败"。
-    # 直接用 .NET 计算哈希，不依赖任何 cmdlet。
+    # 直接用 .NET 计算 SHA-256，不依赖 Get-FileHash cmdlet 或模块自动加载，
+    # 避免跨 PowerShell 版本的 PSModulePath 干扰或精简环境缺少该模块时
+    # 误报为下载失败，且速度更快。
     $sha = [Security.Cryptography.SHA256]::Create()
     $stream = $null
     try {
@@ -1682,6 +1868,50 @@ function Invoke-NativeCapture {
     }
 }
 
+function Expand-ZipArchiveSafely {
+    param(
+        [string]$ArchivePath,
+        [string]$DestinationPath
+    )
+    Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    $destFull = [IO.Path]::GetFullPath($DestinationPath)
+    $destPrefix = if ($destFull.EndsWith([IO.Path]::DirectorySeparatorChar) -or $destFull.EndsWith([IO.Path]::AltDirectorySeparatorChar)) {
+        $destFull
+    } else {
+        $destFull + [IO.Path]::DirectorySeparatorChar
+    }
+    $zip = [IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        # 逐条校验规范化后的目标路径，作为防御纵深拦截 Zip-Slip（兼容未打补丁的旧版 .NET Framework）。
+        foreach ($entry in $zip.Entries) {
+            if ([IO.Path]::IsPathRooted($entry.FullName)) {
+                throw (T ("ZIP 压缩包包含绝对路径，已拒绝解压：{0}" -f $entry.FullName) ("ZIP archive contains a rooted entry path: {0}" -f $entry.FullName))
+            }
+            $entryTarget = [IO.Path]::GetFullPath([IO.Path]::Combine($destFull, $entry.FullName))
+            $isDirEntry = ([string]::IsNullOrEmpty($entry.Name) -and ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')))
+            $withinRoot = $entryTarget.StartsWith($destPrefix, [StringComparison]::OrdinalIgnoreCase) -or ($isDirEntry -and $entryTarget.Equals($destFull, [StringComparison]::OrdinalIgnoreCase))
+            if (-not $withinRoot) {
+                throw (T ("ZIP 压缩包包含越界路径，已拒绝解压：{0}" -f $entry.FullName) ("ZIP archive contains an entry escaping the target directory: {0}" -f $entry.FullName))
+            }
+        }
+        foreach ($entry in $zip.Entries) {
+            $entryTarget = [IO.Path]::GetFullPath([IO.Path]::Combine($destFull, $entry.FullName))
+            if ([string]::IsNullOrEmpty($entry.Name) -and ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\'))) {
+                [void][IO.Directory]::CreateDirectory($entryTarget)
+                continue
+            }
+            $parentDir = [IO.Path]::GetDirectoryName($entryTarget)
+            if (-not [string]::IsNullOrEmpty($parentDir)) {
+                [void][IO.Directory]::CreateDirectory($parentDir)
+            }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $entryTarget, $true)
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
 function Install-PortableNode {
     param([string]$Architecture)
 
@@ -1709,10 +1939,9 @@ function Install-PortableNode {
             Remove-Item -LiteralPath $stagingRoot -Recurse -Force
         }
         New-Item -ItemType Directory -Path $stagingRoot -Force | Out-Null
-        # 使用 .NET ZipFile 替代 Expand-Archive：避免从 PS 7 终端启动时因继承的
-        # PSModulePath 导致 Microsoft.PowerShell.Archive 模块加载失败，且解压更快。
-        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
-        [IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $stagingRoot)
+        # 使用 .NET ZipFile 替代 Expand-Archive，并逐条校验解压目标路径防止路径穿越：
+        # 不依赖 Archive 模块自动加载，且解压更快。
+        Expand-ZipArchiveSafely -ArchivePath $archivePath -DestinationPath $stagingRoot
 
         $stagedNode = Join-Path $expandedNode 'node.exe'
         $stagedNpm = Join-Path $expandedNode 'npm.cmd'
@@ -1741,7 +1970,11 @@ function Install-PortableNode {
             Move-Item -LiteralPath $expandedNode -Destination $NodeRoot
         } catch {
             if (-not (Test-Path -LiteralPath $NodeRoot) -and (Test-Path -LiteralPath $backupRoot)) {
-                Move-Item -LiteralPath $backupRoot -Destination $NodeRoot
+                try {
+                    Move-Item -LiteralPath $backupRoot -Destination $NodeRoot -ErrorAction Stop
+                } catch {
+                    Write-Notice (T ("回滚旧版 Node.js 运行时失败（备份仍保留在 {0}）：{1}" -f $backupRoot, $_.Exception.Message) ("Failed to roll back previous Node.js runtime (backup remains at {0}): {1}" -f $backupRoot, $_.Exception.Message))
+                }
             }
             throw
         }
@@ -1912,7 +2145,7 @@ function Invoke-DshRebuild {
 function Test-NpmAllowListBlocked {
     param([string]$Output)
     if ([string]::IsNullOrWhiteSpace($Output)) { return $false }
-    return ($Output -match '(?im)^\s*npm\s+(err!|error)\b.*(STRICTALLOWSCRIPTS|allowScripts|allow-scripts)')
+    return ($Output -match '(?im)^\s*npm\s+(?:err!|error)(?=\s|$).*(STRICTALLOWSCRIPTS|allowScripts|allow-scripts)')
 }
 
 function Invoke-NodeProbe {
@@ -2012,7 +2245,7 @@ function Ensure-LatestDsh {
         if ($exitCode -ne 0) {
             if ($allowListBlocked) {
                 # 把 npm 报出的包名原样带出来，用户/维护者才知道该核查谁。
-                $blockedNames = @([regex]::Matches($Global:LastNpmOutput, '(?m)^\s*npm error\s+(\S+@\S+)\s+\(') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+                $blockedNames = @([regex]::Matches($Global:LastNpmOutput, '(?im)^\s*npm\s+(?:err!|error)\s+(\S+@\S+)\s+\(') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
                 $nameHint = if ($blockedNames.Count -gt 0) { $blockedNames -join ', ' } else { 'unknown' }
                 throw (T ("npm 安装被安装脚本白名单拦截：上游依赖新增了生命周期脚本，安装器按安全策略拒绝执行。涉及包：{0}。请核查这些包的来源与脚本内容，确认安全后把它们加入 dsh-setup.bat 的 `$AllowedInstallScripts 后重试。" -f $nameHint) ("npm install was blocked by the install-script allowlist: the upstream dependency tree added a lifecycle script and the installer refuses to run it. Packages: {0}. Verify their origin and script contents, then add them to `$AllowedInstallScripts in dsh-setup.bat and retry." -f $nameHint))
             }
@@ -2139,13 +2372,6 @@ function Get-WebPort {
 
 function Main {
     $Global:SessionStopwatch = [Diagnostics.Stopwatch]::StartNew()
-    if ($env:DSH_SETUP_HELP -eq '1') {
-        Show-Help
-        Wait-ForClose (T '按回车键关闭窗口...' 'Press Enter to exit...')
-        $Global:SkipFinalWait = $true
-        return
-    }
-
     if (-not [string]::IsNullOrWhiteSpace($env:DSH_SETUP_BAD_ARG)) {
         switch ($env:DSH_SETUP_ARG_CODE) {
             'port-missing-value' {
@@ -2161,6 +2387,12 @@ function Main {
                 throw (T ("不支持的参数：{0}。请使用 --help 查看支持的完整参数列表。" -f $env:DSH_SETUP_BAD_ARG) ("Unsupported parameter: {0}. Use --help for full options." -f $env:DSH_SETUP_BAD_ARG))
             }
         }
+    }
+    if ($env:DSH_SETUP_HELP -eq '1') {
+        Show-Help
+        Wait-ForClose (T '按回车键关闭窗口...' 'Press Enter to exit...')
+        $Global:SkipFinalWait = $true
+        return
     }
     if (-not [string]::IsNullOrWhiteSpace($env:DSH_SETUP_PORT)) {
         $validatedPort = 0
