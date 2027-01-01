@@ -7,9 +7,9 @@
 ## 它做了什么
 
 - **便携 Node.js**：下载官方 zip 解压到 `dsh-runtime\node`，不替换系统 Node，不改系统环境变量。
-- **完整性校验**：内置已知版本的 SHA-256；其他版本从 npmmirror 与 nodejs.org 双源拉取 `SHASUMS256.txt` 交叉校验，不一致直接中止。哈希用 .NET 计算，不依赖 `Get-FileHash`（该 cmdlet 在从 PowerShell 7 终端启动时会因 `PSModulePath` 冲突而不可用）。
+- **完整性校验**：内置已知版本的 SHA-256；其他版本从 npmmirror 与 nodejs.org 双源拉取 `SHASUMS256.txt` 校验（双源不一致直接中止，单源可用时采信该源，两源均不可达时告警并退化为仅校验 ZIP 结构）。哈希与解压均直接使用 .NET（`SHA256` / `ZipFile`），不依赖 `Get-FileHash` 或 `Expand-Archive`（两者在从 PowerShell 7 终端启动时会因 `PSModulePath` 冲突而不可用）。
 - **失败可区分**：下载失败与校验失败分开统计和提示，避免把"内容不可信"误报成"网络不通"。
-- **安装脚本白名单**：npm 安装时只允许 `dsh-subprocess-local`、`koffi`、`node-pty` 等必要包执行生命周期脚本，其余一律拒绝。
+- **安装脚本白名单**：npm 安装时启用严格模式，只允许 `@deepseek-ai/dsh-subprocess-local`、`koffi`、`node-pty`、`@google/genai`、`protobufjs` 执行生命周期脚本，其余一律拒绝。
 - **原生依赖自检**：安装后实际加载 Koffi、真实 spawn 一个 Windows 伪终端；失败会自动 `npm rebuild`，仍失败才报错。
 - **镜像竞速与回退**：npm 官方源与国内镜像并发查询，镜像落后时改走官方源；断网但本地已有版本时降级为离线启动。
 - **默认安全**：Web 只监听 `127.0.0.1`。要让手机/平板访问必须显式加 `--lan`。
@@ -29,14 +29,14 @@
 | `--lan` | 绑定检测到的局域网 IPv4，供同一 Wi-Fi 设备访问（会暴露服务） |
 | `--port <n>` | 指定 Web 端口；默认 3080，仅未指定端口时才会在 3081–3099 自动顺延，显式端口被占用会报错 |
 | `--no-open` | 服务就绪后不自动唤起浏览器 |
-| `--fast` | 跳过在线版本检查，直接用本地版本秒启 |
+| `--fast` | 跳过在线版本检查，直接用本地版本秒启（与 `--reinstall` 同用时仍走在线查询） |
 | `--reinstall` | 强制重新拉取 dsh 并自检依赖 |
-| `--version <x.y.z>` | 锁定安装指定 dsh 版本（如 `0.4.0-rc.1`）；不指定时跟随 `latest` |
+| `--version <x.y.z>` | 锁定安装指定 dsh 版本（如 `0.4.0-rc.1`，可带前缀 `v`）；不指定时跟随 `latest` |
 | `--clean` | 删除 `dsh-runtime`，下次运行重新部署 |
 | `--create-shortcut` | 在桌面创建快捷方式（可叠加 `--fast` / `--lan`） |
 | `--install-only` | 只安装并自检，不启动 Web 服务 |
 | `--no-pause` | 自动化脚本模式，运行完毕不等待回车 |
-| `--lang <zh\|en>` | 界面语言 |
+| `--lang <zh\|en>` | 界面语言（默认中文系统用 `zh`，其他系统用 `en`） |
 | `--help` | 完整参数说明 |
 
 别名：`--skip-check` = `--fast`、`--update` = `--reinstall`、`--reset` = `--clean`、`--shortcut` = `--create-shortcut`、`-h` = `--help`。
@@ -60,8 +60,8 @@
 - Windows 10 / 11，x64 或 ARM64
 - Windows PowerShell 5.1（系统自带）
 - 脚本所在目录必须可写：安装器会在同级创建 `dsh-runtime\`，放在 `Program Files` 等只读目录会失败
-- 能访问 npm registry 与 nodejs.org，或配置了可用的 `HTTPS_PROXY` / `HTTP_PROXY`（也读取 `ALL_PROXY`，但其中的 socks5 地址会被忽略）
-- 建议安装 Visual C++ 2015–2022 运行库；缺失时脚本会提示，原生模块自检也会给出明确错误
+- 能访问 npm registry / nodejs.org（或国内镜像 `npmmirror`），或配置了可用的 `HTTPS_PROXY` / `HTTP_PROXY`（支持 `http://user:pass@host:port` 认证；也读取 `ALL_PROXY`，但 `.NET` 路径会忽略其中的 socks5 地址）
+- 运行时自动校验 Node.js（`^24.22.3 || >=26.13.1`）与 npm（`>= 11.16.0`）；建议安装对应架构的 Visual C++ 2015–2022 运行库（x64 / ARM64，脚本按原生 64 位环境检测并在缺失时给出对应下载链接）
 
 ## 版本策略
 
@@ -74,13 +74,13 @@
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-installer.ps1
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-installer-functions.ps1
 
-第一个脚本检查静态不变量：UTF-8 BOM、CRLF、批处理头 ASCII、内嵌 PowerShell 语法，以及文档哈希是否与文件一致。
+第一个脚本检查静态不变量：无 UTF-8 BOM、仅 CRLF（无裸 LF/CR）、`.gitattributes` 原样存储（`text: unset`）、批处理头 ASCII、内嵌 PowerShell 语法，以及文档哈希是否与文件一致。
 
-第二个脚本把载荷载入内存后对纯函数做回归测试（显示宽度、版本门槛、版本号校验、代理解析、SHA-256、ZIP 完整性、哈希锚、虚拟网卡分类、局域网地址选择、互斥体命名、端口选择）。它**不联网、不安装任何东西**，可在离线机器上安全运行。
+第二个脚本把载荷载入内存后对纯函数与模拟场景做回归测试（显示宽度、版本门槛、版本号校验、文本本地化、代理解析、SHA-256、ZIP 完整性、哈希锚、下载与重试、残留清理、虚拟网卡分类、局域网地址选择、互斥体命名、端口选择），并覆盖 `cmd.exe` CLI 参数冒烟检查。它**不联网、不安装任何东西**，可在离线机器上安全运行。
 
-CI（GitHub Actions）在每次 push / PR 时依次执行这两个脚本。
+CI（GitHub Actions）在 `push` 到 `main`、PR 及手动触发（`workflow_dispatch`）时依次执行这两个脚本。
 
-退出码约定：`--help` 与正常流程返回 0；参数错误、安装失败、`--clean` 清理失败、`--create-shortcut` 创建快捷方式失败均返回 1。
+退出码约定：`--help` 与正常流程返回 0；参数错误、已有另一实例在运行、安装失败、`--clean` 清理失败、`--create-shortcut` 创建快捷方式失败均返回 1。
 
 ## 详细文档
 

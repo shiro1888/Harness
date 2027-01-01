@@ -16,6 +16,9 @@ set "DSH_SETUP_LANG="
 set "DSH_SETUP_VERSION="
 set "DSH_SETUP_BAD_ARG="
 set "DSH_SETUP_ARG_CODE="
+set "_val="
+set "_opt_var="
+set "_opt_code="
 
 :parse_arguments
 rem Keep this batch section pure ASCII: cmd.exe decodes this UTF-8 file with the
@@ -23,7 +26,7 @@ rem legacy console codepage (e.g. GBK on zh-CN systems), so any non-ASCII text
 rem here gets mojibake'd (or even mis-parsed into phantom commands) before it can
 rem reach an environment variable. Localized messages are generated in the
 rem PowerShell section instead, which reads this file as UTF-8 directly.
-if "%~1"=="" goto run_installer
+if "%~1"=="" goto check_empty_arg
 if /I "%~1"=="--install-only"    set "DSH_SETUP_INSTALL_ONLY=1" & shift & goto parse_arguments
 if /I "%~1"=="--no-pause"        set "DSH_SETUP_NONINTERACTIVE=1" & shift & goto parse_arguments
 if /I "%~1"=="--no-open"         set "DSH_SETUP_NO_OPEN=1" & shift & goto parse_arguments
@@ -38,79 +41,47 @@ if /I "%~1"=="--create-shortcut" set "DSH_SETUP_SHORTCUT=1" & shift & goto parse
 if /I "%~1"=="--shortcut"        set "DSH_SETUP_SHORTCUT=1" & shift & goto parse_arguments
 if /I "%~1"=="--help"            set "DSH_SETUP_HELP=1" & shift & goto parse_arguments
 if /I "%~1"=="-h"                set "DSH_SETUP_HELP=1" & shift & goto parse_arguments
-if /I "%~1"=="--port"            goto parse_port
-if /I "%~1"=="--lang"            goto parse_lang
-if /I "%~1"=="--version"         goto parse_version
+if /I "%~1"=="--port"            set "_opt_var=DSH_SETUP_PORT" & set "_opt_code=port-missing-value" & goto parse_value
+if /I "%~1"=="--lang"            set "_opt_var=DSH_SETUP_LANG" & set "_opt_code=lang-missing-value" & goto parse_value
+if /I "%~1"=="--version"         set "_opt_var=DSH_SETUP_VERSION" & set "_opt_code=version-missing-value" & goto parse_value
 if not defined DSH_SETUP_BAD_ARG set "DSH_SETUP_BAD_ARG=%~1"
 shift
 goto parse_arguments
 
-:parse_port
+:check_empty_arg
+rem Distinguish end-of-args from an explicit empty quoted argument ("") so
+rem commands like --port "" --no-pause --lang zh keep parsing trailing flags.
+if [%1]==[] goto run_installer
+shift
+goto parse_arguments
+
+:parse_value
+if "%~2"=="" goto parse_value_missing
 set "_val=%~2"
-if "%~2"=="" (
-    if not defined DSH_SETUP_BAD_ARG set "DSH_SETUP_BAD_ARG=%~1"
-    if not defined DSH_SETUP_ARG_CODE set "DSH_SETUP_ARG_CODE=port-missing-value"
-    shift
-    goto parse_arguments
-)
-if "%_val:~0,1%"=="-" (
-    if not defined DSH_SETUP_BAD_ARG set "DSH_SETUP_BAD_ARG=%~1"
-    if not defined DSH_SETUP_ARG_CODE set "DSH_SETUP_ARG_CODE=port-missing-value"
-    shift
-    goto parse_arguments
-)
-set "DSH_SETUP_PORT=%~2"
+if "%_val:~0,2%"=="--" goto parse_value_missing
+if /I "%_val%"=="-h" goto parse_value_missing
+set "%_opt_var%=%~2"
 shift
 shift
 goto parse_arguments
 
-:parse_lang
-set "_val=%~2"
-if "%~2"=="" (
-    if not defined DSH_SETUP_BAD_ARG set "DSH_SETUP_BAD_ARG=%~1"
-    if not defined DSH_SETUP_ARG_CODE set "DSH_SETUP_ARG_CODE=lang-missing-value"
-    shift
-    goto parse_arguments
-)
-if "%_val:~0,1%"=="-" (
-    if not defined DSH_SETUP_BAD_ARG set "DSH_SETUP_BAD_ARG=%~1"
-    if not defined DSH_SETUP_ARG_CODE set "DSH_SETUP_ARG_CODE=lang-missing-value"
-    shift
-    goto parse_arguments
-)
-set "DSH_SETUP_LANG=%~2"
-shift
-shift
-goto parse_arguments
-
-:parse_version
-set "_val=%~2"
-if "%~2"=="" (
-    if not defined DSH_SETUP_BAD_ARG set "DSH_SETUP_BAD_ARG=%~1"
-    if not defined DSH_SETUP_ARG_CODE set "DSH_SETUP_ARG_CODE=version-missing-value"
-    shift
-    goto parse_arguments
-)
-if "%_val:~0,1%"=="-" (
-    if not defined DSH_SETUP_BAD_ARG set "DSH_SETUP_BAD_ARG=%~1"
-    if not defined DSH_SETUP_ARG_CODE set "DSH_SETUP_ARG_CODE=version-missing-value"
-    shift
-    goto parse_arguments
-)
-set "DSH_SETUP_VERSION=%~2"
-shift
+:parse_value_missing
+if not defined DSH_SETUP_BAD_ARG set "DSH_SETUP_BAD_ARG=%~1"
+if not defined DSH_SETUP_ARG_CODE set "DSH_SETUP_ARG_CODE=%_opt_code%"
 shift
 goto parse_arguments
 
 :run_installer
 set "_val="
+set "_opt_var="
+set "_opt_code="
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "$raw=[IO.File]::ReadAllText($env:DSH_SETUP_FILE,[Text.Encoding]::UTF8);$marker='# POWERSHELL_START';$offset=$raw.LastIndexOf($marker,[StringComparison]::Ordinal);if($offset -lt 0){throw 'PowerShell payload is missing.'};&([ScriptBlock]::Create($raw.Substring($offset)))"
 exit /b %ERRORLEVEL%
 
 # POWERSHELL_START
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # 控制台代码页必须与 [Console]::OutputEncoding 一致，否则中文会乱码：
 # 中文版 Windows 的控制台默认是 936(GBK)，若只把 OutputEncoding 设为 UTF-8，
@@ -142,16 +113,16 @@ function Restore-ConsoleCodePage {
         $legacy = [System.Text.Encoding]::GetEncoding($Global:OriginalCodePage)
         try { [Console]::OutputEncoding = $legacy } catch {}
         try { [Console]::InputEncoding = $legacy } catch {}
-        $OutputEncoding = $legacy
+        $script:OutputEncoding = $legacy
     } catch {}
     try { $null = & chcp.com $Global:OriginalCodePage 2>&1 } catch {}
-    $null = $Global:ConsoleCodePageChanged = $false
+    $Global:ConsoleCodePageChanged = $false
 }
 
 $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
 if ($consoleCodePage -eq 65001) {
-    [Console]::InputEncoding = $utf8
-    [Console]::OutputEncoding = $utf8
+    try { [Console]::InputEncoding = $utf8 } catch {}
+    try { [Console]::OutputEncoding = $utf8 } catch {}
     $OutputEncoding = $utf8
 } else {
     # 代码页未能切换到 UTF-8（受限环境）：按实际代码页输出，中文才不会乱码。
@@ -236,6 +207,8 @@ $Global:SetupMutex = $null
 $Global:SkipFinalWait = $false
 $Global:SetupExitCode = 0
 $Global:LastNpmOutput = ''
+$Global:CachedCurlExecutable = $null
+$Global:CurlExecutableProbed = $false
 
 function Get-SetupMutexName {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -284,7 +257,7 @@ function Get-DisplayWidth {
     $w = 0
     foreach ($ch in $Text.ToCharArray()) {
         $code = [int]$ch
-        if ($code -ge 0x2500 -and $code -le 0x257F) {
+        if (($code -ge 0x2500 -and $code -le 0x25FF) -or ($code -ge 0x2700 -and $code -le 0x27BF) -or $code -eq 0x00B7 -or $code -eq 0x00D7) {
             $w += 1
         } elseif ($code -gt 127) {
             $w += 2
@@ -307,12 +280,12 @@ function Format-SessionDuration {
     param([long]$Milliseconds)
     $ts = [TimeSpan]::FromMilliseconds($Milliseconds)
     if ($ts.TotalHours -ge 1) {
-        return ("{0}h{1:00}m" -f [int]$ts.TotalHours, $ts.Minutes)
+        return ("{0}h{1:00}m" -f [int][Math]::Floor($ts.TotalHours), $ts.Minutes)
     }
     if ($ts.TotalMinutes -ge 1) {
-        return ("{0}m{1:00}s" -f [int]$ts.TotalMinutes, $ts.Seconds)
+        return ("{0}m{1:00}s" -f [int][Math]::Floor($ts.TotalMinutes), $ts.Seconds)
     }
-    return ("{0}s" -f [int]$ts.TotalSeconds)
+    return ("{0}s" -f [int][Math]::Floor($ts.TotalSeconds))
 }
 
 function Write-BoxHeader {
@@ -454,22 +427,33 @@ function Write-Fail {
     Write-Host $Text -ForegroundColor Red
 }
 
+function Get-VcRedistUrl {
+    param([string]$Architecture = '')
+    if ([string]::IsNullOrWhiteSpace($Architecture)) {
+        try { $Architecture = Get-MachineArchitecture } catch { $Architecture = 'x64' }
+    }
+    if ($Architecture -eq 'arm64') {
+        return 'https://aka.ms/vs/17/release/vc_redist.arm64.exe'
+    }
+    return 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
+}
+
 function Test-VcRedistInstalled {
-    $paths = @(
-        (Join-Path $env:SystemRoot "System32\vcruntime140.dll"),
-        (Join-Path $env:SystemRoot "SysWOW64\vcruntime140.dll")
-    )
-    foreach ($p in $paths) {
-        if (Test-Path -LiteralPath $p -PathType Leaf) { return $true }
+    param([string]$Architecture = '')
+    if ([string]::IsNullOrWhiteSpace($Architecture)) {
+        try { $Architecture = Get-MachineArchitecture } catch { $Architecture = 'x64' }
     }
-    $regKeys = @(
-        "HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64",
-        "HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x86",
-        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
-    )
-    foreach ($k in $regKeys) {
-        if (Test-Path -LiteralPath $k) { return $true }
-    }
+    $dllPath = Join-Path $env:SystemRoot 'System32\vcruntime140.dll'
+    if (Test-Path -LiteralPath $dllPath -PathType Leaf) { return $true }
+
+    $regArch = if ($Architecture -eq 'arm64') { 'arm64' } else { 'x64' }
+    $regKey = "HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\$regArch"
+    try {
+        if (Test-Path -LiteralPath $regKey) {
+            $props = Get-ItemProperty -LiteralPath $regKey -ErrorAction Stop
+            if ($null -ne $props -and $props.Installed -eq 1) { return $true }
+        }
+    } catch {}
     return $false
 }
 
@@ -479,7 +463,7 @@ function Show-QuickActionMenu {
         if ([Console]::IsInputRedirected) { return $null }
     } catch { return $null }
 
-    if ($env:DSH_SETUP_FAST -eq '1' -or $env:DSH_SETUP_REINSTALL -eq '1' -or $env:DSH_SETUP_CLEAN -eq '1' -or $env:DSH_SETUP_SHORTCUT -eq '1' -or $env:DSH_SETUP_INSTALL_ONLY -eq '1') {
+    if ($env:DSH_SETUP_FAST -eq '1' -or $env:DSH_SETUP_REINSTALL -eq '1' -or $env:DSH_SETUP_CLEAN -eq '1' -or $env:DSH_SETUP_SHORTCUT -eq '1' -or $env:DSH_SETUP_INSTALL_ONLY -eq '1' -or -not [string]::IsNullOrWhiteSpace($env:DSH_SETUP_VERSION) -or -not [string]::IsNullOrWhiteSpace($env:DSH_SETUP_PORT) -or $env:DSH_SETUP_LAN -eq '1') {
         return $null
     }
 
@@ -543,7 +527,8 @@ function Show-QuickActionMenu {
     Write-Host "`r  │  " -NoNewline -ForegroundColor DarkCyan
     Write-Host (T '模式选定 ' 'Selected ') -NoNewline -ForegroundColor Gray
     Write-Host '❯ ' -NoNewline -ForegroundColor Cyan
-    Write-Host ("{0}" -f $desc).PadRight(44) -ForegroundColor White
+    $descPad = [Math]::Max(0, 44 - (Get-DisplayWidth $desc))
+    Write-Host ("{0}{1}" -f $desc, (' ' * $descPad)) -ForegroundColor White
     Write-BoxFooter
     Write-Host ''
 
@@ -555,21 +540,26 @@ function Start-WebHeartbeatPing {
         [int]$Port,
         [string]$HostAddress = '127.0.0.1'
     )
+    $rs = $null
+    $ps = $null
     try {
+        $state = [hashtable]::Synchronized(@{ Stop = $false })
         $rs = [RunspaceFactory]::CreateRunspace()
         $rs.Open()
         $ps = [PowerShell]::Create()
         $ps.Runspace = $rs
         $null = $ps.AddScript({
-            param($p, $h, $isEn)
+            param($p, $h, $isEn, $sharedState)
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            while ($sw.Elapsed.TotalSeconds -lt 15) {
+            while ($sw.Elapsed.TotalSeconds -lt 15 -and -not $sharedState.Stop) {
                 Start-Sleep -Milliseconds 600
+                if ($sharedState.Stop) { break }
                 try {
                     $req = [System.Net.HttpWebRequest]::Create(("http://{0}:{1}/" -f $h, $p))
                     # 本机/局域网探活必须直连：机房常配系统代理，一旦代理把
                     # 192.168.x.x 也接管，心跳会一直超时、误报服务未就绪。
                     $req.Proxy = $null
+                    $req.AllowAutoRedirect = $false
                     $req.Timeout = 1000
                     $resp = $null
                     try {
@@ -580,6 +570,7 @@ function Start-WebHeartbeatPing {
                     }
                     if ($null -ne $resp) {
                         try { $resp.Close() } catch {}
+                        if ($sharedState.Stop) { break }
                         $msg = if ($isEn) {
                             ("Web heartbeat alive: HTTP responded in {0:N1}s." -f $sw.Elapsed.TotalSeconds)
                         } else {
@@ -596,18 +587,74 @@ function Start-WebHeartbeatPing {
                     }
                 } catch {}
             }
-        }).AddArgument($Port).AddArgument($HostAddress).AddArgument($Global:IsEnglish)
-        $null = $ps.BeginInvoke()
-    } catch {}
+        }).AddArgument($Port).AddArgument($HostAddress).AddArgument($Global:IsEnglish).AddArgument($state)
+        $handle = $ps.BeginInvoke()
+        return [pscustomobject]@{
+            PowerShell  = $ps
+            Runspace    = $rs
+            AsyncResult = $handle
+            State       = $state
+        }
+    } catch {
+        if ($null -ne $ps) { try { $ps.Dispose() } catch {} }
+        if ($null -ne $rs) { try { $rs.Close() } catch {}; try { $rs.Dispose() } catch {} }
+        return $null
+    }
+}
+
+function Stop-WebHeartbeatPing {
+    param($Heartbeat)
+    if ($null -eq $Heartbeat) { return }
+    try { $Heartbeat.State.Stop = $true } catch {}
+    if ($null -ne $Heartbeat.PowerShell) {
+        try { $Heartbeat.PowerShell.Stop() } catch {}
+        try { $Heartbeat.PowerShell.Dispose() } catch {}
+    }
+    if ($null -ne $Heartbeat.Runspace) {
+        try { $Heartbeat.Runspace.Close() } catch {}
+        try { $Heartbeat.Runspace.Dispose() } catch {}
+    }
 }
 
 # 虚拟/隧道网卡识别：--lan 只能绑定手机可达的物理网卡，VPN 与虚拟化接口都要跳过。
-$Global:VirtualNicPattern = '(?i)(vEthernet|VirtualBox|VMware|WSL|Tailscale|ZeroTier|Hyper-V|Docker|Loopback|Teredo|ISATAP|WireGuard|OpenVPN|TAP-Windows|Sangfor|EasyConnect|AnyConnect)'
+$Global:VirtualNicPattern = '(?i)(vEthernet|VirtualBox|VMware|WSL|Tailscale|ZeroTier|Hyper-V|Docker|Loopback|Teredo|ISATAP|WireGuard|OpenVPN|TAP-Windows|Sangfor|EasyConnect|AnyConnect|Wintun|Clash|Mihomo|sing-box)'
 
 function Test-VirtualNicName {
     param([string]$Name)
     if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
     return ($Name -match $Global:VirtualNicPattern)
+}
+
+function Test-ValidLanIPv4 {
+    param([string]$Address)
+    if ([string]::IsNullOrWhiteSpace($Address)) { return $false }
+    # 排除回环、APIPA 以及 Clash/TUN 等基准测试 fake-ip 网段 (198.18.0.0/15)。
+    return ($Address -notmatch '^(127\.|169\.254\.|198\.1[89]\.)')
+}
+
+function Select-BestLanIPv4 {
+    param([string[]]$Candidates)
+    $valid = @($Candidates | Where-Object { Test-ValidLanIPv4 $_ } | Select-Object -Unique)
+    if ($valid.Count -eq 0) { return $null }
+    $private = $valid | Where-Object { $_ -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)' } | Select-Object -First 1
+    if ($private) { return $private }
+    $nonCgnat = $valid | Where-Object { $_ -notmatch '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.' } | Select-Object -First 1
+    if ($nonCgnat) { return $nonCgnat }
+    return $valid[0]
+}
+
+function Test-NetIPAddressCandidate {
+    param(
+        $Entry,
+        [int[]]$VirtualIndexes
+    )
+    return (
+        (Test-ValidLanIPv4 ([string]$Entry.IPAddress)) -and
+        $Entry.PrefixOrigin -ne 'WellKnown' -and
+        $Entry.AddressState -eq 'Preferred' -and
+        $Entry.InterfaceIndex -notin $VirtualIndexes -and
+        -not (Test-VirtualNicName ([string]$Entry.InterfaceAlias))
+    )
 }
 
 function Get-LocalLanIp {
@@ -624,45 +671,31 @@ function Get-LocalLanIp {
     } catch {}
 
     # 多网卡机器（Wi-Fi + 有线 + VPN 同时在线）上，枚举顺序不可靠。先跟随
-    # 默认路由，那才是这台机器实际在用的出口网卡；Get-NetRoute 不可用时静默跳过。
+    # 默认路由的实际有效跃点数（RouteMetric + InterfaceMetric）；Get-NetRoute 不可用时静默跳过。
     try {
-        $defaultRoute = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop |
-            Sort-Object RouteMetric, InterfaceMetric |
-            Select-Object -First 1
-        if ($null -ne $defaultRoute) {
-            $routedCandidate = Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $defaultRoute.InterfaceIndex -ErrorAction Stop |
-                Where-Object {
-                    $_.IPAddress -notmatch '^(169\.254|127\.)' -and
-                    $_.PrefixOrigin -ne 'WellKnown' -and
-                    $_.AddressState -eq 'Preferred' -and
-                    $_.InterfaceIndex -notin $virtualIndexes -and
-                    -not (Test-VirtualNicName $_.InterfaceAlias)
-                } |
-                Select-Object -First 1
-            if ($null -ne $routedCandidate -and -not [string]::IsNullOrWhiteSpace($routedCandidate.IPAddress)) {
-                return $routedCandidate.IPAddress
-            }
+        $defaultRoutes = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop |
+            Sort-Object @{ Expression = { [int]$_.RouteMetric + [int]$_.InterfaceMetric } })
+        foreach ($route in $defaultRoutes) {
+            $routedCandidates = @(Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $route.InterfaceIndex -ErrorAction Stop |
+                Where-Object { Test-NetIPAddressCandidate -Entry $_ -VirtualIndexes $virtualIndexes } |
+                Select-Object -ExpandProperty IPAddress)
+            $bestRouted = Select-BestLanIPv4 -Candidates $routedCandidates
+            if ($bestRouted) { return $bestRouted }
         }
     } catch {}
 
     try {
-        $candidate = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
-            Where-Object {
-                $_.IPAddress -notmatch '^(169\.254|127\.)' -and
-                $_.PrefixOrigin -ne 'WellKnown' -and
-                $_.AddressState -eq 'Preferred' -and
-                $_.InterfaceIndex -notin $virtualIndexes -and
-                -not (Test-VirtualNicName $_.InterfaceAlias)
-            } |
-            Select-Object -First 1
-        if ($null -ne $candidate -and -not [string]::IsNullOrWhiteSpace($candidate.IPAddress)) {
-            return $candidate.IPAddress
-        }
+        $candidates = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
+            Where-Object { Test-NetIPAddressCandidate -Entry $_ -VirtualIndexes $virtualIndexes } |
+            Select-Object -ExpandProperty IPAddress)
+        $best = Select-BestLanIPv4 -Candidates $candidates
+        if ($best) { return $best }
     } catch {}
 
     # 第二级回退：直接枚举 .NET 网卡，跳过 Down/Tunnel/Loopback；这一级能识别
     # 网卡描述里的虚拟化关键字（NetTCPIP 不可用时的主力路径）。
     try {
+        $nicCandidates = @()
         foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
             if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
             if ($nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback -or
@@ -671,21 +704,21 @@ function Get-LocalLanIp {
 
             foreach ($address in $nic.GetIPProperties().UnicastAddresses) {
                 if ($address.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and
-                    $address.Address.IPAddressToString -notmatch '^(127\.|169\.254)') {
-                    return $address.Address.IPAddressToString
+                    (Test-ValidLanIPv4 $address.Address.IPAddressToString)) {
+                    $nicCandidates += $address.Address.IPAddressToString
                 }
             }
         }
+        $bestNic = Select-BestLanIPv4 -Candidates $nicCandidates
+        if ($bestNic) { return $bestNic }
     } catch {}
 
-    # 最后一级才用 DNS 主机名解析：此时已无法识别虚拟网卡，只排除 loopback/APIPA。
+    # 最后一级才用 DNS 主机名解析：此时已无法识别虚拟网卡，只排除 loopback/APIPA/fake-ip。
     try {
-        $dnsAddress = [System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()) |
-            Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and $_.IPAddressToString -notmatch '^(127\.|169\.254)' } |
-            Select-Object -First 1
-        if ($null -ne $dnsAddress) {
-            return $dnsAddress.IPAddressToString
-        }
+        $dnsCandidates = @([System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()) |
+            Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and (Test-ValidLanIPv4 $_.IPAddressToString) } |
+            Select-Object -ExpandProperty IPAddressToString)
+        return (Select-BestLanIPv4 -Candidates $dnsCandidates)
     } catch {}
     return $null
 }
@@ -703,7 +736,7 @@ function Get-HardwareSpecSummary {
         if ($memGb) {
             return ("{0}C/{1}G" -f $cores, $memGb)
         } elseif ($cores) {
-            return ("{0} Cores" -f $cores)
+            return (T ("{0} 核" -f $cores) ("{0} Cores" -f $cores))
         }
     } catch {}
     return $null
@@ -744,7 +777,7 @@ function Show-StatusCard {
 }
 
 function Show-Banner {
-    $verText = Get-InstalledDshVersion
+    $verText = Get-InstalledDshVersion -Quiet
     $verBadge = if ($verText) { "v$verText" } else { "Installer" }
 
     Write-Host ''
@@ -836,7 +869,7 @@ function Show-Help {
     Write-Host (T '  │    --install-only        仅安装与自检依赖，不启动服务' '  │    --install-only        Install and probe, do not start web') -ForegroundColor Gray
     Write-Host (T '  │    --fast, --skip-check  极速模式：跳过版本检查秒启本地' '  │    --fast, --skip-check  Fast mode: skip check, launch local') -ForegroundColor Gray
     Write-Host (T '  │    --reinstall, --update 强制重装：重拉核心包并自检依赖' '  │    --reinstall, --update Reinstall: refetch core & probe') -ForegroundColor Gray
-    Write-Host (T '  │    --version <x.y.z>    锁定 dsh 版本（默认跟随 latest）' '  │    --version <x.y.z>    Pin dsh version (default: latest)') -ForegroundColor Gray
+    Write-Host (T '  │    --version <x.y.z>     锁定 dsh 版本（默认跟随 latest）' '  │    --version <x.y.z>     Pin dsh version (default: latest)') -ForegroundColor Gray
     Write-Host (T '  │    --clean, --reset      清理并重置便携目录 (dsh-runtime)' '  │    --clean, --reset      Clean portable runtime directory') -ForegroundColor Gray
     Write-Host (T '  │    --create-shortcut     创建桌面快捷方式 (--shortcut)' '  │    --create-shortcut     Create shortcut (--shortcut)') -ForegroundColor Gray
     Write-Host (T '  │    --port <端口号>       指定 Web 端口（默认 3080；仅默认端口被占用时顺延）' '  │    --port <number>       Set web port (default 3080; auto only when omitted)') -ForegroundColor Gray
@@ -876,6 +909,9 @@ function Wait-ForClose {
     if ($env:DSH_SETUP_NONINTERACTIVE -eq '1') {
         return
     }
+    try {
+        if ([Console]::IsInputRedirected) { return }
+    } catch { return }
     Write-Host ''
     try {
         [void](Read-Host $Text)
@@ -888,6 +924,8 @@ function New-DesktopShortcut {
     param(
         [string]$Arguments = ""
     )
+    $wsh = $null
+    $shortcut = $null
     try {
         $desktop = [Environment]::GetFolderPath('Desktop')
         $shortcutPath = Join-Path $desktop 'DeepSeek Harness.lnk'
@@ -903,11 +941,17 @@ function New-DesktopShortcut {
             $shortcut.IconLocation = "$NodeExe,0"
         }
         $shortcut.Save()
-        [System.Runtime.InteropServices.Marshal]::ReleaseComObject($wsh) | Out-Null
         return $shortcutPath
     } catch {
         Write-Notice (T ("创建桌面快捷方式失败：{0}" -f $_.Exception.Message) ("Failed to create desktop shortcut: {0}" -f $_.Exception.Message))
         return $null
+    } finally {
+        if ($null -ne $shortcut) {
+            try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($shortcut) | Out-Null } catch {}
+        }
+        if ($null -ne $wsh) {
+            try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($wsh) | Out-Null } catch {}
+        }
     }
 }
 
@@ -953,6 +997,65 @@ function Get-EnvProxyArgument {
     return @{}
 }
 
+function ConvertFrom-ProxyUri {
+    param([Uri]$ProxyUri)
+    if ([string]::IsNullOrEmpty($ProxyUri.UserInfo)) {
+        return [pscustomobject]@{ Uri = $ProxyUri; User = ''; Password = ''; HasAuth = $false }
+    }
+    $sep = $ProxyUri.UserInfo.IndexOf(':')
+    if ($sep -ge 0) {
+        $user = [Uri]::UnescapeDataString($ProxyUri.UserInfo.Substring(0, $sep))
+        $pass = [Uri]::UnescapeDataString($ProxyUri.UserInfo.Substring($sep + 1))
+    } else {
+        $user = [Uri]::UnescapeDataString($ProxyUri.UserInfo)
+        $pass = ''
+    }
+    $builder = New-Object System.UriBuilder($ProxyUri)
+    $builder.UserName = ''
+    $builder.Password = ''
+    return [pscustomobject]@{ Uri = $builder.Uri; User = $user; Password = $pass; HasAuth = $true }
+}
+
+function New-EnvWebProxy {
+    param([Uri]$ProxyUri)
+    $parsed = ConvertFrom-ProxyUri -ProxyUri $ProxyUri
+    $proxy = New-Object System.Net.WebProxy($parsed.Uri)
+    if ($parsed.HasAuth) {
+        $proxy.Credentials = New-Object System.Net.NetworkCredential($parsed.User, $parsed.Password)
+    }
+    return $proxy
+}
+
+function Get-WebProxyParameters {
+    $proxyArgument = Get-EnvProxyArgument
+    if (-not $proxyArgument.ContainsKey('Proxy')) { return @{} }
+    $parsed = ConvertFrom-ProxyUri -ProxyUri $proxyArgument.Proxy
+    $params = @{ Proxy = $parsed.Uri }
+    if ($parsed.HasAuth -and -not [string]::IsNullOrEmpty($parsed.User)) {
+        $secPass = New-Object System.Security.SecureString
+        foreach ($ch in $parsed.Password.ToCharArray()) { $secPass.AppendChar($ch) }
+        $secPass.MakeReadOnly()
+        $params.ProxyCredential = New-Object System.Management.Automation.PSCredential($parsed.User, $secPass)
+    }
+    return $params
+}
+
+function ConvertTo-RegistryRelease {
+    param(
+        $Meta,
+        [string]$Name,
+        [string]$Registry
+    )
+    if ($null -eq $Meta) { return $null }
+    $latest = Get-NormalizedDshVersion ([string]$Meta.'dist-tags'.latest)
+    if ([string]::IsNullOrWhiteSpace($latest)) { return $null }
+    return [pscustomobject]@{
+        Name = $Name
+        Registry = $Registry
+        Latest = $latest
+    }
+}
+
 function Invoke-ParallelRegistryQuery {
     param(
         [string]$OfficialRegistry = 'https://registry.npmjs.org',
@@ -963,31 +1066,38 @@ function Invoke-ParallelRegistryQuery {
     $officialRes = $null
     $mirrorRes = $null
     $client = $null
+    $handler = $null
+    $headers = @{
+        'User-Agent' = 'deepseek-harness-windows-installer'
+        'Accept'     = 'application/vnd.npm.install-v1+json'
+    }
 
     try {
         Add-Type -AssemblyName System.Net.Http -ErrorAction Stop
         $handler = New-Object System.Net.Http.HttpClientHandler
         # 与 Invoke-RestMethod 回退、压缩包下载共用同一套代理解析：裸 host:port
-        # 补成 http://，socks5 等 WebProxy 不支持的协议直接跳过（否则
-        # GetStringAsync 会立刻返回 faulted task，一个源都查不到）。
+        # 补成 http://，socks5 等 WebProxy 不支持的协议直接跳过；UserInfo 凭据
+        # 显式转换为 NetworkCredential 以支持需认证的企业代理。
         $proxyArgument = Get-EnvProxyArgument
         if ($proxyArgument.ContainsKey('Proxy')) {
             try {
-                $handler.Proxy = New-Object System.Net.WebProxy($proxyArgument.Proxy)
+                $handler.Proxy = New-EnvWebProxy -ProxyUri $proxyArgument.Proxy
                 $handler.UseProxy = $true
             } catch {}
         }
         $client = New-Object System.Net.Http.HttpClient($handler)
+        $handler = $null
         $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
-        $client.DefaultRequestHeaders.Add('User-Agent', 'deepseek-harness-windows-installer')
-        $client.DefaultRequestHeaders.Add('Accept', 'application/vnd.npm.install-v1+json')
+        $client.DefaultRequestHeaders.Add('User-Agent', $headers['User-Agent'])
+        $client.DefaultRequestHeaders.Add('Accept', $headers['Accept'])
 
         $taskOff = $null
         $taskMir = $null
         try { $taskOff = $client.GetStringAsync("$OfficialRegistry/@deepseek-ai%2Fdsh") } catch {}
         try { $taskMir = $client.GetStringAsync("$MirrorRegistry/@deepseek-ai%2Fdsh") } catch {}
 
-        # 智能竞速等待：国内镜像通常极速返回，一旦镜像完成，最多再给官方 1.2 秒缓冲，避免死等超时
+        # 智能竞速等待：只有镜像成功返回时才启动 1.2 秒缓冲，避免镜像瞬时报错
+        # 就过早截断健康的官方源查询。
         $stopwatch = [Diagnostics.Stopwatch]::StartNew()
         $maxWaitMs = $TimeoutSec * 1000
         $mirrorDoneTime = -1
@@ -997,7 +1107,7 @@ function Invoke-ParallelRegistryQuery {
                 $offSettled = ($null -eq $taskOff -or $taskOff.IsCompleted)
                 $mirSettled = ($null -eq $taskMir -or $taskMir.IsCompleted)
                 if ($offSettled -and $mirSettled) { break }
-                if ($mirSettled -and $mirrorDoneTime -lt 0) {
+                if ($null -ne $taskMir -and $taskMir.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion -and $mirrorDoneTime -lt 0) {
                     $mirrorDoneTime = $stopwatch.ElapsedMilliseconds
                 }
                 if ($mirrorDoneTime -ge 0 -and ($stopwatch.ElapsedMilliseconds - $mirrorDoneTime) -gt 1200) {
@@ -1007,31 +1117,15 @@ function Invoke-ParallelRegistryQuery {
             }
         }
 
-        if ($null -ne $taskOff -and $taskOff.IsCompleted -and -not $taskOff.IsFaulted -and -not $taskOff.IsCanceled) {
+        if ($null -ne $taskOff -and $taskOff.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
             try {
-                $meta = $taskOff.Result | ConvertFrom-Json
-                $latest = [string]$meta.'dist-tags'.latest
-                if (-not [string]::IsNullOrWhiteSpace($latest)) {
-                    $officialRes = [pscustomobject]@{
-                        Name = 'npm 官方仓库'
-                        Registry = $OfficialRegistry
-                        Latest = $latest
-                    }
-                }
+                $officialRes = ConvertTo-RegistryRelease -Meta ($taskOff.Result | ConvertFrom-Json) -Name 'npm 官方仓库' -Registry $OfficialRegistry
             } catch {}
         }
 
-        if ($null -ne $taskMir -and $taskMir.IsCompleted -and -not $taskMir.IsFaulted -and -not $taskMir.IsCanceled) {
+        if ($null -ne $taskMir -and $taskMir.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
             try {
-                $meta = $taskMir.Result | ConvertFrom-Json
-                $latest = [string]$meta.'dist-tags'.latest
-                if (-not [string]::IsNullOrWhiteSpace($latest)) {
-                    $mirrorRes = [pscustomobject]@{
-                        Name = '国内 npm 镜像'
-                        Registry = $MirrorRegistry
-                        Latest = $latest
-                    }
-                }
+                $mirrorRes = ConvertTo-RegistryRelease -Meta ($taskMir.Result | ConvertFrom-Json) -Name '国内 npm 镜像' -Registry $MirrorRegistry
             } catch {}
         }
     } catch {
@@ -1040,22 +1134,23 @@ function Invoke-ParallelRegistryQuery {
         if ($null -ne $client) {
             try { $client.Dispose() } catch {}
         }
+        if ($null -ne $handler) {
+            try { $handler.Dispose() } catch {}
+        }
     }
 
-    # 回退条件不再依赖异常：GetStringAsync 在代理协议不受支持时返回的是
-    # faulted task（不抛异常），旧的实现因此永远不会回退。哪个源没拿到结果
-    # 就补查哪个，避免成功路径白等超时。
+    # 回退处理 HttpClient 不可用、任务未完成/超时或瞬时失败的场景；
+    # 只补查未拿到结果的源，避免成功路径白等超时。
     if ($null -eq $officialRes -or $null -eq $mirrorRes) {
-        $proxyArgument = Get-EnvProxyArgument
+        $proxyParams = Get-WebProxyParameters
         $targets = @()
         if ($null -eq $officialRes) { $targets += , @($OfficialRegistry, 'npm 官方仓库') }
         if ($null -eq $mirrorRes) { $targets += , @($MirrorRegistry, '国内 npm 镜像') }
         foreach ($target in $targets) {
             try {
-                $meta = Invoke-RestMethod -Uri "$($target[0])/@deepseek-ai%2Fdsh" -TimeoutSec 5 -Headers @{ Accept = 'application/vnd.npm.install-v1+json' } @proxyArgument
-                $lat = [string]$meta.'dist-tags'.latest
-                if (-not [string]::IsNullOrWhiteSpace($lat)) {
-                    $obj = [pscustomobject]@{ Name = $target[1]; Registry = $target[0]; Latest = $lat }
+                $meta = Invoke-RestMethod -Uri "$($target[0])/@deepseek-ai%2Fdsh" -TimeoutSec 5 -Headers $headers @proxyParams
+                $obj = ConvertTo-RegistryRelease -Meta $meta -Name $target[1] -Registry $target[0]
+                if ($null -ne $obj) {
                     if ($target[0] -eq $OfficialRegistry) { $officialRes = $obj } else { $mirrorRes = $obj }
                 }
             } catch {}
@@ -1096,8 +1191,12 @@ function Resolve-DshVersionSource {
 
     foreach ($source in $sources) {
         try {
-            $proxyArgument = Get-EnvProxyArgument
-            $meta = Invoke-RestMethod -Uri ("{0}/@deepseek-ai%2Fdsh/{1}" -f $source.Registry, $Version) -TimeoutSec 8 -Headers @{ Accept = 'application/vnd.npm.install-v1+json' } @proxyArgument
+            $proxyParams = Get-WebProxyParameters
+            $headers = @{
+                'User-Agent' = 'deepseek-harness-windows-installer'
+                'Accept'     = 'application/vnd.npm.install-v1+json'
+            }
+            $meta = Invoke-RestMethod -Uri ("{0}/@deepseek-ai%2Fdsh/{1}" -f $source.Registry, $Version) -TimeoutSec 8 -Headers $headers @proxyParams
             if ([string]$meta.version -eq $Version) {
                 return [pscustomobject]@{
                     Name = $source.Name
@@ -1145,8 +1244,8 @@ function Get-LatestDshRelease {
         throw (T ("无法在 npm 官方仓库或国内镜像找到版本 {0}，或当前网络无法访问仓库。请核对版本号后重试。" -f $pinned) ("Cannot find version {0} in npm official registry or CN mirror, or the network is unreachable. Check the version and retry." -f $pinned))
     }
 
-    # 1. 如果用户指定了 --fast 或 --skip-check，且本地已有正常运行版本，直接跳过网络检查
-    if ($env:DSH_SETUP_FAST -eq '1') {
+    # 1. 如果用户指定了 --fast 或 --skip-check（且未要求强制重装），且本地已有正常运行版本，直接跳过网络检查
+    if ($env:DSH_SETUP_FAST -eq '1' -and $env:DSH_SETUP_REINSTALL -ne '1') {
         if (-not [string]::IsNullOrWhiteSpace($InstalledVersion) -and (Test-Path -LiteralPath $DshCmd -PathType Leaf)) {
             Write-Info (T '已启用极速模式 (--fast)，跳过在线版本检查，直接加载本地版本。' 'Fast mode (--fast) enabled: skipping online version check, loading the local version.')
             return [pscustomobject]@{
@@ -1213,6 +1312,7 @@ function Get-LatestDshRelease {
 }
 
 function Get-InstalledDshVersion {
+    param([switch]$Quiet)
     if (-not (Test-Path -LiteralPath $DshManifest -PathType Leaf)) {
         return $null
     }
@@ -1221,7 +1321,9 @@ function Get-InstalledDshVersion {
         $manifest = Get-Content -LiteralPath $DshManifest -Raw -Encoding UTF8 | ConvertFrom-Json
         return [string]$manifest.version
     } catch {
-        Write-Notice (T '现有 dsh 包信息无法读取，将执行修复安装。' 'Existing dsh package manifest unreadable, repairing.')
+        if (-not $Quiet) {
+            Write-Notice (T '现有 dsh 包信息无法读取，将执行修复安装。' 'Existing dsh package manifest unreadable, repairing.')
+        }
         return $null
     }
 }
@@ -1243,8 +1345,8 @@ function Get-LatestNodeRelease {
 
     foreach ($source in $sources) {
         try {
-            $proxyArgument = Get-EnvProxyArgument
-            $releases = Invoke-RestMethod -Uri $source.Index -TimeoutSec 15 -Headers @{ 'User-Agent' = 'deepseek-harness-windows-installer' } @proxyArgument
+            $proxyParams = Get-WebProxyParameters
+            $releases = Invoke-RestMethod -Uri $source.Index -TimeoutSec 15 -Headers @{ 'User-Agent' = 'deepseek-harness-windows-installer' } @proxyParams
             $release = $null
             foreach ($candidate in $releases) {
                 if ($candidate.lts -and ($candidate.files -contains $requiredFile) -and (Test-SupportedNodeVersion ([string]$candidate.version))) {
@@ -1315,8 +1417,8 @@ function Get-NodeArchiveHash {
     $found = @()
     foreach ($source in $sources) {
         try {
-            $proxyArgument = Get-EnvProxyArgument
-            $text = [string](Invoke-RestMethod -Uri $source -TimeoutSec 15 -Headers @{ 'User-Agent' = 'deepseek-harness-windows-installer' } @proxyArgument)
+            $proxyParams = Get-WebProxyParameters
+            $text = [string](Invoke-RestMethod -Uri $source -TimeoutSec 15 -Headers @{ 'User-Agent' = 'deepseek-harness-windows-installer' } @proxyParams)
             $pattern = '^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($ArchiveName) + '\s*$'
             foreach ($line in ($text -split '\r?\n')) {
                 if ($line -match $pattern) {
@@ -1341,8 +1443,13 @@ function Get-NodeArchiveHash {
 }
 
 function Get-CurlExecutable {
+    if ($Global:CurlExecutableProbed) {
+        return $Global:CachedCurlExecutable
+    }
+    $Global:CurlExecutableProbed = $true
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
     if ($null -eq $curl) {
+        $Global:CachedCurlExecutable = $null
         return $null
     }
 
@@ -1365,10 +1472,11 @@ function Get-CurlExecutable {
         $ErrorActionPreference = $savedErrorAction
     }
 
-    return [pscustomobject]@{
+    $Global:CachedCurlExecutable = [pscustomobject]@{
         Path = $curl.Source
         SupportsRevokeBestEffort = $supportsRevokeBestEffort
     }
+    return $Global:CachedCurlExecutable
 }
 
 function Invoke-SingleDownload {
@@ -1411,8 +1519,8 @@ function Invoke-SingleDownload {
         Write-Notice (T ("curl 下载失败（退出码 {0}），改用系统下载组件重试。" -f $curlExitCode) ("curl download failed (exit code {0}), retrying with system web client." -f $curlExitCode))
     }
 
-    $proxyArgument = Get-EnvProxyArgument
-    Invoke-WebRequest -Uri $Uri -OutFile $Destination -UseBasicParsing -TimeoutSec 120 @proxyArgument
+    $proxyParams = Get-WebProxyParameters
+    Invoke-WebRequest -Uri $Uri -OutFile $Destination -UseBasicParsing -TimeoutSec 120 @proxyParams
 }
 
 function Test-ZipArchive {
@@ -1549,9 +1657,29 @@ function Invoke-FileDownload {
 
     $detail = if ([string]::IsNullOrWhiteSpace($lastError)) { '' } else { T ("最近错误：{0}" -f $lastError) ("Last error: {0}" -f $lastError) }
     if ($checksumFailures -gt 0) {
-        throw (T ("所有下载源均未通过完整性校验（下载失败 {0} 次，校验失败 {1} 次）。文件已下载但内容不可信，请检查代理、镜像或系统时间后重试。{2}" -f $downloadFailures, $checksumFailures, $detail) ("Every download source failed the integrity check ({0} download failure(s), {1} checksum failure(s)). The file arrived but its content is untrusted; check the proxy, mirror, or system clock and retry. {2}" -f $downloadFailures, $checksumFailures, $detail))
+        throw (T ("所有下载源均未通过完整性校验（下载失败 {0} 次，校验失败 {1} 次）。文件已下载但内容不可信，请检查代理或镜像后重试。{2}" -f $downloadFailures, $checksumFailures, $detail) ("Every download source failed the integrity check ({0} download failure(s), {1} checksum failure(s)). The file arrived but its content is untrusted; check the proxy or mirror and retry. {2}" -f $downloadFailures, $checksumFailures, $detail))
     }
     throw (T ("所有 Node.js 下载地址均不可用，请检查网络连接后重试。{0}" -f $detail) ("All Node.js download URLs failed. Please check network and retry. {0}" -f $detail))
+}
+
+function Invoke-NativeCapture {
+    param(
+        [string]$Executable,
+        [string[]]$Arguments = @()
+    )
+    $savedErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $lines = @(& $Executable @Arguments 2>&1 | ForEach-Object { [string]$_ })
+        $output = ([string]::Join([Environment]::NewLine, $lines)).Trim()
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $savedErrorAction
+    }
+    return [pscustomobject]@{
+        ExitCode = [int]$code
+        Output   = $output
+    }
 }
 
 function Install-PortableNode {
@@ -1560,8 +1688,7 @@ function Install-PortableNode {
     $release = Get-LatestNodeRelease -Architecture $Architecture
     $version = $release.Version
     $archiveName = "node-$version-win-$Architecture.zip"
-    # Expand-Archive 只认 .zip 扩展名，临时文件必须以 .zip 结尾；
-    # .node-tmp- 前缀用于运行前自动清扫上次中断的残留。
+    # 临时文件保持 .zip 扩展名，.node-tmp- 前缀用于运行前自动清扫上次中断的残留。
     $archivePath = Join-Path $RuntimeRoot (".node-tmp-{0}" -f $archiveName)
     $stagingRoot = Join-Path $RuntimeRoot (".node-install-{0}" -f $PID)
     $backupRoot = Join-Path $RuntimeRoot (".node-backup-{0}" -f $PID)
@@ -1582,7 +1709,10 @@ function Install-PortableNode {
             Remove-Item -LiteralPath $stagingRoot -Recurse -Force
         }
         New-Item -ItemType Directory -Path $stagingRoot -Force | Out-Null
-        Expand-Archive -LiteralPath $archivePath -DestinationPath $stagingRoot -Force
+        # 使用 .NET ZipFile 替代 Expand-Archive：避免从 PS 7 终端启动时因继承的
+        # PSModulePath 导致 Microsoft.PowerShell.Archive 模块加载失败，且解压更快。
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+        [IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $stagingRoot)
 
         $stagedNode = Join-Path $expandedNode 'node.exe'
         $stagedNpm = Join-Path $expandedNode 'npm.cmd'
@@ -1590,9 +1720,14 @@ function Install-PortableNode {
             throw (T 'Node.js 压缩包解压后缺少 node.exe 或 npm.cmd' 'Node.js archive extraction missing node.exe or npm.cmd.')
         }
 
-        $reportedVersion = (& $stagedNode --version 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or $reportedVersion -ne $version) {
-            throw (T ("Node.js 自检失败，期望 {0}，实际输出 {1}" -f $version, $reportedVersion) ("Node.js probe failed, expected {0}, got {1}" -f $version, $reportedVersion))
+        $nodeProbe = Invoke-NativeCapture -Executable $stagedNode -Arguments @('--version')
+        if ($nodeProbe.ExitCode -ne 0 -or $nodeProbe.Output -ne $version) {
+            throw (T ("Node.js 自检失败，期望 {0}，实际输出 {1}" -f $version, $nodeProbe.Output) ("Node.js probe failed, expected {0}, got {1}" -f $version, $nodeProbe.Output))
+        }
+
+        $npmProbe = Invoke-NativeCapture -Executable $stagedNpm -Arguments @('--version')
+        if ($npmProbe.ExitCode -ne 0 -or -not (Test-MinimumVersion $npmProbe.Output $MinimumNpmVersion)) {
+            throw (T ("暂存便携 npm 版本不符合白名单要求（需要 >= {0}，实际 {1}）。" -f $MinimumNpmVersion, $npmProbe.Output) ("Staged portable npm does not satisfy allow-scripts requirement (need >= {0}, got {1})." -f $MinimumNpmVersion, $npmProbe.Output))
         }
 
         if (Test-Path -LiteralPath $backupRoot) {
@@ -1612,15 +1747,19 @@ function Install-PortableNode {
         }
 
         if (Test-Path -LiteralPath $backupRoot) {
-            Remove-Item -LiteralPath $backupRoot -Recurse -Force
+            try {
+                Remove-Item -LiteralPath $backupRoot -Recurse -Force -ErrorAction Stop
+            } catch {
+                Write-Notice (T ("旧运行时备份暂未清理（稍后会自动回收）：{0}" -f $_.Exception.Message) ("Could not remove old runtime backup yet (will be cleaned later): {0}" -f $_.Exception.Message))
+            }
         }
         Write-Ok (T ("便携 Node.js {0} 安装完成（来源: {1}）" -f $version, (Get-DisplayName $release.Name)) ("Portable Node.js {0} installed (source: {1})" -f $version, (Get-DisplayName $release.Name)))
     } finally {
         if (Test-Path -LiteralPath $archivePath) {
-            Remove-Item -LiteralPath $archivePath -Force
+            try { Remove-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue } catch {}
         }
         if (Test-Path -LiteralPath $stagingRoot) {
-            Remove-Item -LiteralPath $stagingRoot -Recurse -Force
+            try { Remove-Item -LiteralPath $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
         }
     }
 }
@@ -1659,12 +1798,14 @@ function Ensure-PortableNode {
     $architecture = Get-MachineArchitecture
     if ((Test-Path -LiteralPath $NodeExe -PathType Leaf) -and (Test-Path -LiteralPath $NpmCmd -PathType Leaf)) {
         try {
-            $version = (& $NodeExe --version 2>&1 | Out-String).Trim()
-            $npmVer = (& $NpmCmd --version 2>&1 | Out-String).Trim()
-            if (($version -match '^v\d+\.\d+\.\d+$') -and (Test-SupportedNodeVersion $version) -and (Test-MinimumVersion $npmVer $MinimumNpmVersion)) {
+            $nodeProbe = Invoke-NativeCapture -Executable $NodeExe -Arguments @('--version')
+            $npmProbe = Invoke-NativeCapture -Executable $NpmCmd -Arguments @('--version')
+            $version = $nodeProbe.Output
+            $npmVer = $npmProbe.Output
+            if ($nodeProbe.ExitCode -eq 0 -and $npmProbe.ExitCode -eq 0 -and ($version -match '^v\d+\.\d+\.\d+$') -and (Test-SupportedNodeVersion $version) -and (Test-MinimumVersion $npmVer $MinimumNpmVersion)) {
                 $swNode.Stop()
                 Write-TimedLine -Prefix "  ● [1/3] " -Title (T ("便携 Node.js 运行时就绪 ({0} {1})" -f $version, $architecture) ("Portable Node.js runtime ready ({0} {1})" -f $version, $architecture)) -ElapsedMs $swNode.ElapsedMilliseconds
-                return [pscustomobject]@{ Version = $version; Architecture = $architecture }
+                return [pscustomobject]@{ Version = $version; NpmVersion = $npmVer; Architecture = $architecture }
             }
             Write-Notice (T ("现有便携运行时低于 dsh 要求（Node ^24.22.3 或 >=26.13.1，npm >= {0}），正在自动重建。" -f $MinimumNpmVersion) ("Existing portable runtime is below dsh requirements (Node ^24.22.3 or >=26.13.1, npm >= {0}); rebuilding automatically." -f $MinimumNpmVersion))
         } catch {
@@ -1674,16 +1815,18 @@ function Ensure-PortableNode {
 
     Install-PortableNode -Architecture $architecture
     $swNode.Stop()
-    $version = (& $NodeExe --version 2>&1 | Out-String).Trim()
-    $npmVer = (& $NpmCmd --version 2>&1 | Out-String).Trim()
-    if (-not (Test-SupportedNodeVersion $version)) {
+    $nodeProbe = Invoke-NativeCapture -Executable $NodeExe -Arguments @('--version')
+    $npmProbe = Invoke-NativeCapture -Executable $NpmCmd -Arguments @('--version')
+    $version = $nodeProbe.Output
+    $npmVer = $npmProbe.Output
+    if ($nodeProbe.ExitCode -ne 0 -or -not (Test-SupportedNodeVersion $version)) {
         throw (T ("便携 Node.js 版本不符合 dsh 要求（需要 ^24.22.3 或 >=26.13.1，实际 {0}）。" -f $version) ("Portable Node.js version does not satisfy dsh requirements (need ^24.22.3 or >=26.13.1, got {0})." -f $version))
     }
-    if (-not (Test-MinimumVersion $npmVer $MinimumNpmVersion)) {
+    if ($npmProbe.ExitCode -ne 0 -or -not (Test-MinimumVersion $npmVer $MinimumNpmVersion)) {
         throw (T ("便携 npm 版本仍低于依赖白名单要求（需要 >= {0}，实际 {1}）。" -f $MinimumNpmVersion, $npmVer) ("Portable npm is still below the allow-scripts requirement (need >= {0}, got {1})." -f $MinimumNpmVersion, $npmVer))
     }
     Write-TimedLine -Prefix "  ● [1/3] " -Title (T ("便携 Node.js 安装部署完成 ({0} {1})" -f $version, $architecture) ("Portable Node.js installed ({0} {1})" -f $version, $architecture)) -ElapsedMs $swNode.ElapsedMilliseconds
-    return [pscustomobject]@{ Version = $version; Architecture = $architecture }
+    return [pscustomobject]@{ Version = $version; NpmVersion = $npmVer; Architecture = $architecture }
 }
 
 function Invoke-NpmWithOutput {
@@ -1720,6 +1863,29 @@ function Invoke-NpmWithOutput {
     return [int]$code
 }
 
+function New-DshNpmArguments {
+    param(
+        [string]$Command,
+        [string]$Target,
+        [string]$Registry = ''
+    )
+
+    $arguments = @(
+        '--userconfig', $NpmConfig,
+        '--cache', $NpmCache,
+        $Command, '--global', $Target,
+        '--prefix', $NodeRoot,
+        "--allow-scripts=$AllowedInstallScripts",
+        '--strict-allow-scripts=true',
+        '--no-fund',
+        '--no-audit'
+    )
+    if (-not [string]::IsNullOrWhiteSpace($Registry)) {
+        $arguments += "--registry=$Registry"
+    }
+    return $arguments
+}
+
 function Invoke-DshInstall {
     param(
         [string]$Version,
@@ -1731,41 +1897,22 @@ function Invoke-DshInstall {
         $Registry = 'https://registry.npmjs.org'
     }
 
-    $package = "@deepseek-ai/dsh@$Version"
-    $arguments = @(
-        '--userconfig', $NpmConfig,
-        '--cache', $NpmCache,
-        'install', '--global', $package,
-        '--prefix', $NodeRoot,
-        "--registry=$Registry",
-        '--prefer-online',
-        "--allow-scripts=$AllowedInstallScripts",
-        '--strict-allow-scripts=true',
-        '--no-fund',
-        '--no-audit'
-    )
-
+    $arguments = New-DshNpmArguments -Command 'install' -Target "@deepseek-ai/dsh@$Version" -Registry $Registry
+    $arguments += '--prefer-online'
     return (Invoke-NpmWithOutput -Arguments $arguments)
 }
 
 function Invoke-DshRebuild {
     param([string]$Registry = '')
 
-    $arguments = @(
-        '--userconfig', $NpmConfig,
-        '--cache', $NpmCache,
-        'rebuild', '--global', '@deepseek-ai/dsh',
-        '--prefix', $NodeRoot,
-        "--allow-scripts=$AllowedInstallScripts",
-        '--strict-allow-scripts=true',
-        '--no-fund',
-        '--no-audit'
-    )
-    if (-not [string]::IsNullOrWhiteSpace($Registry)) {
-        $arguments += "--registry=$Registry"
-    }
-
+    $arguments = New-DshNpmArguments -Command 'rebuild' -Target '@deepseek-ai/dsh' -Registry $Registry
     return (Invoke-NpmWithOutput -Arguments $arguments)
+}
+
+function Test-NpmAllowListBlocked {
+    param([string]$Output)
+    if ([string]::IsNullOrWhiteSpace($Output)) { return $false }
+    return ($Output -match '(?im)^\s*npm\s+(err!|error)\b.*(STRICTALLOWSCRIPTS|allowScripts|allow-scripts)')
 }
 
 function Invoke-NodeProbe {
@@ -1774,19 +1921,7 @@ function Invoke-NodeProbe {
         [string]$Argument
     )
 
-    $savedErrorAction = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $output = (& $NodeExe -e $JavaScript $Argument 2>&1 | Out-String).Trim()
-        $code = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $savedErrorAction
-    }
-
-    return [pscustomobject]@{
-        ExitCode = [int]$code
-        Output = $output
-    }
+    return (Invoke-NativeCapture -Executable $NodeExe -Arguments @('-e', $JavaScript, $Argument))
 }
 
 function Find-DshDependencyDirectory {
@@ -1816,7 +1951,7 @@ function Test-DshRuntimeDependencies {
         }
 
         $ptyRoot = Find-DshDependencyDirectory -Name 'node-pty'
-        $ptyScript = "const p=require(process.argv[1]);const c=p.spawn(process.env.ComSpec||'cmd.exe',['/d','/c','echo DSH_PTY_PROBE'],{name:'xterm',cols:80,rows:24,cwd:process.cwd(),env:process.env});let out='';const t=setTimeout(()=>process.exit(21),5000);c.onData(d=>out+=d);c.onExit(e=>{clearTimeout(t);process.exit(e.exitCode===0&&out.includes('DSH_PTY_PROBE')?0:22)});"
+        $ptyScript = "const p=require(process.argv[1]);const c=p.spawn(process.env.ComSpec||'cmd.exe',['/d','/c','echo DSH_PTY_PROBE'],{name:'xterm',cols:80,rows:24,cwd:process.cwd(),env:process.env});let out='';const t=setTimeout(()=>{try{c.kill()}catch{}process.exit(21)},5000);c.onData(d=>out+=d);c.onExit(e=>{clearTimeout(t);process.exit(e.exitCode===0&&out.includes('DSH_PTY_PROBE')?0:22)});"
         $ptyProbe = Invoke-NodeProbe -JavaScript $ptyScript -Argument $ptyRoot
         if ($ptyProbe.ExitCode -ne 0) {
             return [pscustomobject]@{ Ok = $false; Message = (T ("伪终端自检失败，退出码 {0}：{1}" -f $ptyProbe.ExitCode, $ptyProbe.Output) ("PTY probe failed with exit code {0}: {1}" -f $ptyProbe.ExitCode, $ptyProbe.Output)) }
@@ -1867,11 +2002,11 @@ function Ensure-LatestDsh {
         $swInstall = [Diagnostics.Stopwatch]::StartNew()
         $exitCode = Invoke-DshInstall -Version $release.Latest -Registry $release.Registry
         # 白名单拦截是依赖树本身的问题，换仓库重试只会再失败一次，直接跳过。
-        $allowListBlocked = ($Global:LastNpmOutput -match 'STRICTALLOWSCRIPTS|allowScripts|allow-scripts')
+        $allowListBlocked = Test-NpmAllowListBlocked -Output $Global:LastNpmOutput
         if ($exitCode -ne 0 -and -not $allowListBlocked -and $release.FallbackRegistry -and $release.FallbackRegistry -ne $release.Registry) {
             Write-Notice (T '国内镜像安装遇到异常，正在改用 npm 官方仓库自动重试...' 'Mirror install encountered an issue, retrying with official npm registry...')
             $exitCode = Invoke-DshInstall -Version $release.Latest -Registry $release.FallbackRegistry
-            $allowListBlocked = ($Global:LastNpmOutput -match 'STRICTALLOWSCRIPTS|allowScripts|allow-scripts')
+            $allowListBlocked = Test-NpmAllowListBlocked -Output $Global:LastNpmOutput
         }
         $swInstall.Stop()
         if ($exitCode -ne 0) {
@@ -1894,8 +2029,9 @@ function Ensure-LatestDsh {
         throw (T ("未找到启动文件：{0}" -f $DshCmd) ("Executable not found: {0}" -f $DshCmd))
     }
 
-    $cliOutput = (& $DshCmd --version 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
+    $cliProbe = Invoke-NativeCapture -Executable $DshCmd -Arguments @('--version')
+    $cliOutput = $cliProbe.Output
+    if ($cliProbe.ExitCode -ne 0) {
         throw (T ("dsh --version 运行失败：{0}" -f $cliOutput) ("dsh --version execution failed: {0}" -f $cliOutput))
     }
     $cliLines = @($cliOutput -split '\r?\n' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -1928,7 +2064,8 @@ function Ensure-LatestDsh {
         }
         $runtimeProbe = Test-DshRuntimeDependencies
         if (-not $runtimeProbe.Ok) {
-            throw (T ("dsh 依赖修复后仍未通过自检：{0}。如缺少 VC++ 运行库，请安装：https://aka.ms/vs/17/release/vc_redist.x64.exe" -f $runtimeProbe.Message) ("dsh probe failed after rebuild: {0}. If VC++ runtime is missing, install: https://aka.ms/vs/17/release/vc_redist.x64.exe" -f $runtimeProbe.Message))
+            $vcUrl = Get-VcRedistUrl
+            throw (T ("dsh 依赖修复后仍未通过自检：{0}。如缺少 VC++ 运行库，请安装：{1}" -f $runtimeProbe.Message, $vcUrl) ("dsh probe failed after rebuild: {0}. If VC++ runtime is missing, install: {1}" -f $runtimeProbe.Message, $vcUrl))
         }
     }
     $swProbe.Stop()
@@ -2122,8 +2259,10 @@ function Main {
     }
 
     # Visual C++ 运行库健康体检
-    if (-not (Test-VcRedistInstalled)) {
-        Write-Notice (T '未检测到 Visual C++ 2015-2022 运行库，如遇启动异常请安装：https://aka.ms/vs/17/release/vc_redist.x64.exe' 'Visual C++ runtime not detected. If native probes fail, install: https://aka.ms/vs/17/release/vc_redist.x64.exe')
+    $vcArch = try { Get-MachineArchitecture } catch { 'x64' }
+    if (-not (Test-VcRedistInstalled -Architecture $vcArch)) {
+        $vcUrl = Get-VcRedistUrl -Architecture $vcArch
+        Write-Notice (T ("未检测到 Visual C++ 2015-2022 运行库，如遇启动异常请安装：{0}" -f $vcUrl) ("Visual C++ runtime not detected. If native probes fail, install: {0}" -f $vcUrl))
     }
 
     Write-BoxHeader -Title (T '部署流水线' 'Deployment Pipeline') -BadgeText 'PIPELINE' -BadgeBg DarkCyan -BadgeFg Black
@@ -2132,11 +2271,6 @@ function Main {
 
     $nodeMeta = Ensure-PortableNode
     $env:PATH = "$NodeRoot;$env:PATH"
-
-    $npmVersion = (& $NpmCmd --version 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw (T ("npm 无法运行：{0}" -f $npmVersion) ("npm failed to run: {0}" -f $npmVersion))
-    }
 
     Write-Host '  │  │' -ForegroundColor DarkCyan
     $dshMeta = Ensure-LatestDsh
@@ -2172,7 +2306,7 @@ function Main {
     Show-Dashboard -Port $port -HostAddress $webHost.Host -LanMode $webHost.IsLan -NoOpen ($env:DSH_SETUP_NO_OPEN -eq '1')
 
     # 启动后台异步 Web 活跃心跳探测
-    Start-WebHeartbeatPing -Port $port -HostAddress $webHost.Host
+    $heartbeat = Start-WebHeartbeatPing -Port $port -HostAddress $webHost.Host
 
     $webArguments = @('web', '--port', "$port")
     if ($webHost.IsLan) {
@@ -2181,8 +2315,12 @@ function Main {
     if ($env:DSH_SETUP_NO_OPEN -eq '1') {
         $webArguments += '--no-open'
     }
-    & $DshCmd @webArguments
-    $webExitCode = $LASTEXITCODE
+    try {
+        & $DshCmd @webArguments
+        $webExitCode = $LASTEXITCODE
+    } finally {
+        Stop-WebHeartbeatPing -Heartbeat $heartbeat
+    }
     # 正常退出码包括：0、130 (SIGINT/Ctrl+C)、-1073741510 (0xC000013A STATUS_CONTROL_C_EXIT) 等
     $isGracefulExit = ($webExitCode -eq 0 -or $webExitCode -eq 130 -or $webExitCode -eq -1073741510 -or $webExitCode -eq 3221225786)
     if (-not $isGracefulExit) {
